@@ -1,0 +1,23 @@
+# Python
+backend/.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Runtime & secrets
+.env
+.env.local
+data/
+artifacts/
+*.db
+*.sqlite
+*.webm
+*.mp4
+calibration.json
