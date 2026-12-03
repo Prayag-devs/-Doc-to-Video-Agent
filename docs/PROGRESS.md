@@ -2,7 +2,7 @@
 
 - [x] 1. Config and models
 - [x] 2. Decision layer
-- [ ] 3. Ingestion and planner
+- [x] 3. Ingestion and planner
 - [ ] 4. Browser service
 - [ ] 5. Explorer
 - [ ] 6. Compiler
