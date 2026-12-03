@@ -1,0 +1,10 @@
+{
+  "target": "local_fixture_dashboard",
+  "expected_steps": 4,
+  "expected_visible_text": [
+    "Created project: Apollo Rocket (production)",
+    "Metrics Ready: 99.8% uptime"
+  ],
+  "expected_video_resolution": "1920x1080",
+  "zero_model_calls_during_replay": true
+}

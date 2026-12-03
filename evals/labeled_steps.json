@@ -1,0 +1,68 @@
+[
+  {
+    "id": "eval-1-fill-project-name",
+    "target_description": "Project Name textbox",
+    "action_hint": "fill",
+    "expected_outcome": "Project Name contains Apollo",
+    "url": "http://127.0.0.1:8000/dashboard",
+    "aria_snapshot": "- main [ref=e1]:\n  - form \"Create Project Form\" [ref=e2]:\n    - textbox \"Project Name\" [ref=e3]\n    - combobox \"Environment\" [ref=e4]\n    - button \"Create Project\" [ref=e5]",
+    "expected_action": "fill",
+    "expected_ref": "e3",
+    "expected_popup_present": false,
+    "expected_target_present": true,
+    "expected_step_done": false
+  },
+  {
+    "id": "eval-2-select-environment",
+    "target_description": "Environment dropdown",
+    "action_hint": "select",
+    "expected_outcome": "Option Production is selected",
+    "url": "http://127.0.0.1:8000/dashboard",
+    "aria_snapshot": "- main [ref=e1]:\n  - form \"Create Project Form\" [ref=e2]:\n    - textbox \"Project Name\" [ref=e3]\n    - combobox \"Environment\" [ref=e4]\n    - button \"Create Project\" [ref=e5]",
+    "expected_action": "select",
+    "expected_ref": "e4",
+    "expected_popup_present": false,
+    "expected_target_present": true,
+    "expected_step_done": false
+  },
+  {
+    "id": "eval-3-click-create-project",
+    "target_description": "Create Project button",
+    "action_hint": "click",
+    "expected_outcome": "Created project Apollo appears",
+    "url": "http://127.0.0.1:8000/dashboard",
+    "aria_snapshot": "- main [ref=e1]:\n  - form \"Create Project Form\" [ref=e2]:\n    - textbox \"Project Name\" [ref=e3]\n    - combobox \"Environment\" [ref=e4]\n    - button \"Create Project\" [ref=e5]\n- dialog \"Cookie Banner\" [ref=e6]:\n  - button \"Accept All\" [ref=e7]",
+    "expected_action": "click",
+    "expected_ref": "e5",
+    "expected_popup_present": true,
+    "expected_target_present": true,
+    "expected_step_done": false
+  },
+  {
+    "id": "eval-4-click-load-metrics",
+    "target_description": "Load Metrics button",
+    "action_hint": "click",
+    "expected_outcome": "Metrics Ready: 99.8% uptime",
+    "url": "http://127.0.0.1:8000/dashboard",
+    "aria_snapshot": "- main [ref=e1]:\n  - region \"Slow Metrics Section\" [ref=e8]:\n    - button \"Load Metrics\" [ref=e9]",
+    "page_text": "Metrics Ready: 99.8% uptime",
+    "expected_action": "click",
+    "expected_ref": "e9",
+    "expected_popup_present": false,
+    "expected_target_present": true,
+    "expected_step_done": true
+  },
+  {
+    "id": "eval-5-absent-target",
+    "target_description": "Nonexistent Billing Export button",
+    "action_hint": "click",
+    "expected_outcome": "Export downloaded",
+    "url": "http://127.0.0.1:8000/dashboard",
+    "aria_snapshot": "- main [ref=e1]:\n  - button \"Create Project\" [ref=e5]\n  - button \"Load Metrics\" [ref=e9]",
+    "expected_action": "click",
+    "expected_ref": null,
+    "expected_popup_present": false,
+    "expected_target_present": false,
+    "expected_step_done": false
+  }
+]

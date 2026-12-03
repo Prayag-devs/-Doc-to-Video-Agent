@@ -10,5 +10,5 @@
 - [x] 8. Supervisor and repair
 - [x] 9. API and storage
 - [x] 10. Frontend
-- [ ] 11. Calibration CLI
+- [x] 11. Calibration CLI
 - [ ] 12. Ops
