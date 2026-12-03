@@ -3,7 +3,7 @@
 - [x] 1. Config and models
 - [x] 2. Decision layer
 - [x] 3. Ingestion and planner
-- [ ] 4. Browser service
+- [x] 4. Browser service
 - [ ] 5. Explorer
 - [ ] 6. Compiler
 - [ ] 7. Replay recorder
