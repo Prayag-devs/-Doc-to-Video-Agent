@@ -1,0 +1,49 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: doc2video
+      POSTGRES_PASSWORD: doc2video_dev_password
+      POSTGRES_DB: doc2video
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U doc2video -d doc2video"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    ipc: host
+    env_file:
+      - ../.env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://doc2video:doc2video_dev_password@postgres:5432/doc2video
+      ARTIFACT_DIR: /app/artifacts
+      CALIBRATION_FILE: /app/data/calibration.json
+      HEADLESS: "true"
+    ports:
+      - "8000:8000"
+    volumes:
+      - ../artifacts:/app/artifacts
+      - ../data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.frontend
+    ports:
+      - "5173:80"
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:

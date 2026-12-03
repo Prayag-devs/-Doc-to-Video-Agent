@@ -11,4 +11,4 @@
 - [x] 9. API and storage
 - [x] 10. Frontend
 - [x] 11. Calibration CLI
-- [ ] 12. Ops
+- [x] 12. Ops
