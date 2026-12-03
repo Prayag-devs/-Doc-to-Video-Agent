@@ -1,6 +1,6 @@
 # Doc-to-Video Agent — Build Progress
 
-- [ ] 1. Config and models
+- [x] 1. Config and models
 - [ ] 2. Decision layer
 - [ ] 3. Ingestion and planner
 - [ ] 4. Browser service

@@ -1,0 +1,147 @@
+"""Run lifecycle, API schemas, step log entries, artifacts, and SSE event models."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from app.models.plan import Plan
+from app.models.storyboard import Storyboard
+
+
+class RunStatus(StrEnum):
+    """Lifecycle states of a doc-to-video run."""
+
+    PENDING = "pending"
+    PLANNING = "planning"
+    PLANNED = "planned"
+    EXPLORING = "exploring"
+    COMPILING = "compiling"
+    RECORDING = "recording"
+    REPAIRING = "repairing"
+    WAITING_HANDOFF = "waiting_handoff"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class StepStatus(StrEnum):
+    """Execution states of an individual step."""
+
+    PENDING = "pending"
+    STARTED = "started"
+    DECIDED = "decided"
+    ACTED = "acted"
+    VERIFIED = "verified"
+    FAILED = "failed"
+    REPAIRED = "repaired"
+    SKIPPED = "skipped"
+
+
+EventType = Literal[
+    "run.status",
+    "plan.ready",
+    "step.started",
+    "step.decision",
+    "step.action",
+    "step.verified",
+    "step.failed",
+    "handoff.required",
+    "run.completed",
+    "run.failed",
+]
+
+
+class RunOptions(BaseModel):
+    """Configurable per-run execution options."""
+
+    fps: int = Field(default=30, ge=1, le=60)
+    convert_mp4: bool = False
+    use_stub: bool = False
+    headless: bool = True
+    decision_provider: Literal["jev", "openai", "stub"] | None = None
+    auto_start: bool = False
+
+
+class RunCreateRequest(BaseModel):
+    """JSON body alternative to multipart `POST /runs`."""
+
+    target_url: str
+    doc_text: str | None = None
+    doc_filename: str = "instructions.md"
+    credentials: dict[str, str] = Field(default_factory=dict)
+    options: RunOptions = Field(default_factory=RunOptions)
+
+
+class StepLogEntry(BaseModel):
+    """Structured step execution record for UI timeline and final step report."""
+
+    step_id: str
+    order: int = Field(ge=1)
+    title: str
+    phase: Literal["explore", "replay", "repair"] = "explore"
+    status: StepStatus
+    action: str | None = None
+    confidence: float | None = None
+    used_fallback: bool = False
+    screenshot_url: str | None = None
+    error: str | None = None
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class ArtifactInfo(BaseModel):
+    """Metadata and download path for a generated run artifact."""
+
+    name: str
+    kind: Literal["video_webm", "video_mp4", "screenshot", "storyboard", "report", "trace"]
+    path: str
+    url: str
+    size_bytes: int = 0
+
+
+class HandoffInfo(BaseModel):
+    """Human intervention prompt when the supervisor pauses a run."""
+
+    reason: str
+    step_id: str | None = None
+    screenshot_url: str | None = None
+    instructions: str = "Resolve the blocker (e.g., CAPTCHA/2FA or confirm action) and resume."
+
+
+class HandoffResumeRequest(BaseModel):
+    """Optional payload when resuming a paused run."""
+
+    confirm_step_ids: list[str] = Field(default_factory=list)
+    updated_credentials: dict[str, str] = Field(default_factory=dict)
+    note: str | None = None
+
+
+class RunDetail(BaseModel):
+    """Full run state returned by `GET /runs/{id}`."""
+
+    id: str
+    status: RunStatus
+    target_url: str
+    doc_filename: str
+    options: RunOptions
+    plan: Plan | None = None
+    storyboard: Storyboard | None = None
+    steps: list[StepLogEntry] = Field(default_factory=list)
+    artifacts: list[ArtifactInfo] = Field(default_factory=list)
+    handoff: HandoffInfo | None = None
+    error: str | None = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class SSEEventMessage(BaseModel):
+    """Typed SSE event payload pushed to clients."""
+
+    event: EventType
+    run_id: str
+    step_id: str | None = None
+    data: dict[str, Any] = Field(default_factory=dict)
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
