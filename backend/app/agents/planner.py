@@ -279,8 +279,16 @@ def _parse_step_heuristics(
         return "goto", url_val or text, url_val, f"Page navigates to {url_val or 'target URL'}"
 
     if any(w in lowered for w in ("select ", "choose ", "dropdown")):
-        val = quoted[1] if len(quoted) >= 2 else (quoted[0] if quoted else "Default")
-        target = quoted[0] if quoted else text
+        in_match = re.search(r"\b(?:in|from|on)\s+(?:the\s+)?(.+)$", text, flags=re.IGNORECASE)
+        if len(quoted) >= 2:
+            val = quoted[0]
+            target = quoted[1]
+        elif in_match:
+            val = quoted[0] if quoted else "Default"
+            target = in_match.group(1).strip().strip('"\'.')
+        else:
+            val = quoted[0] if quoted else "Default"
+            target = text
         return "select", target, val, f"Option {val} is selected"
 
     if any(w in lowered for w in ("type ", "enter ", "fill ", "input ")):
