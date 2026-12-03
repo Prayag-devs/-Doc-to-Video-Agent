@@ -7,7 +7,7 @@
 - [x] 5. Explorer
 - [x] 6. Compiler
 - [x] 7. Replay recorder
-- [ ] 8. Supervisor and repair
+- [x] 8. Supervisor and repair
 - [ ] 9. API and storage
 - [ ] 10. Frontend
 - [ ] 11. Calibration CLI
