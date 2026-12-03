@@ -45,7 +45,7 @@ async def run_spike() -> None:
             refs = re.findall(r"\[ref=([^\]]+)\]", snap)
             for ref in refs:
                 norm = await page.get_by_ref(ref).normalize()
-                print(f"{ref} -> {str(norm)}")
+                print(f"{ref} -> {norm!s}")
 
             await page.screencast.start(
                 path=out_video,
