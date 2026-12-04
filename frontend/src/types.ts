@@ -50,6 +50,7 @@ export interface PlanStep {
   critical: boolean;
   confirmed: boolean;
   chapter_title: string | null;
+  narration_text?: string | null;
 }
 
 export interface Plan {
@@ -70,6 +71,43 @@ export interface RunOptions {
   headless: boolean;
   decision_provider: "jev" | "openai" | "stub" | null;
   auto_start: boolean;
+  narrate?: boolean;
+  narration_script?: Record<string, string>;
+  tts_model?: string | null;
+  tts_voice?: string | null;
+  tts_style?: string | null;
+}
+
+export interface TtsVoiceInfo {
+  name: string;
+  gender: string | null;
+  language_codes: string[];
+}
+
+export interface TtsVoicesResponse {
+  default_model: string;
+  default_voice: string;
+  default_style: string;
+  voices: TtsVoiceInfo[];
+}
+
+export interface NarrationTimestampItem {
+  step_id: number;
+  title: string;
+  text: string;
+  start_ms: number;
+  end_ms: number;
+  duration_ms: number;
+  start_timecode?: string;
+  end_timecode?: string;
+  clip_filename?: string;
+  cached?: boolean;
+}
+
+export interface NarrationTimestampsPayload {
+  total_clips: number;
+  total_duration_ms: number;
+  events: NarrationTimestampItem[];
 }
 
 export interface StepLogEntry {
@@ -88,7 +126,16 @@ export interface StepLogEntry {
 
 export interface ArtifactInfo {
   name: string;
-  kind: "video_webm" | "video_mp4" | "screenshot" | "storyboard" | "report" | "trace";
+  kind:
+    | "video_webm"
+    | "video_mp4"
+    | "audio_mp3"
+    | "audio_wav"
+    | "timestamps"
+    | "screenshot"
+    | "storyboard"
+    | "report"
+    | "trace";
   path: string;
   url: string;
   size_bytes: number;

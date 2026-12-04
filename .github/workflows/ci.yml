@@ -26,18 +26,20 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.lock
-          pip install --no-deps -e .
+          pip install --no-deps -e ../gemini_audio_pipeline -e .
           playwright install --with-deps chromium
 
       - name: Lint and typecheck
         working-directory: backend
         run: |
-          ruff check app spikes
+          ruff check app spikes ../gemini_audio_pipeline
           mypy app
 
       - name: Run pytest suite
         working-directory: backend
-        run: pytest
+        run: |
+          pytest
+          pytest ../gemini_audio_pipeline/tests
 
   frontend:
     runs-on: ubuntu-latest

@@ -12,6 +12,7 @@ dependencies = [
   "aiosqlite==0.22.1",
   "asyncpg==0.32.0",
   "fastapi==0.165.0",
+  "google-genai==3.7.0",
   "httpx==0.29.0",
   "openai==3.63.0",
   "pillow==13.0.0",
@@ -21,6 +22,7 @@ dependencies = [
   "pydantic-settings==2.16.3",
   "pypdf==7.2.0",
   "python-docx==1.2.0",
+  "python-dotenv==1.2.4",
   "python-multipart==0.0.34",
   "sqlalchemy==2.1.9",
   "typesafe-sdk[pil]==0.7.6",
@@ -68,5 +70,6 @@ exclude = ["app/db/migrations"]
 module = [
   "pypdf.*",
   "docx.*",
+  "gemini_audio_pipeline",
 ]
 ignore_missing_imports = true

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from gemini_audio_pipeline import TTSEngine
 from pydantic import BaseModel, Field
 
 from app.agents.explorer import ExplorerAgent, HandoffRequiredError
@@ -70,6 +71,11 @@ class Supervisor:
         budgets: Budgets | None = None,
         fps: int = 30,
         convert_mp4: bool = False,
+        narrate: bool = False,
+        narration_engine: TTSEngine | None = None,
+        narration_overrides: Mapping[str, str] | None = None,
+        tts_voice: str | None = None,
+        tts_style: str | None = None,
         on_event: EventSink | None = None,
         on_status: StatusSink | None = None,
         wait_for_handoff: HandoffWaiter | None = None,
@@ -83,6 +89,11 @@ class Supervisor:
         self._budgets_cfg = budgets or Budgets()
         self._fps = fps
         self._convert_mp4 = convert_mp4
+        self._narrate = narrate
+        self._narration_engine = narration_engine
+        self._narration_overrides = dict(narration_overrides or {})
+        self._tts_voice = tts_voice
+        self._tts_style = tts_style
         self._on_event = on_event
         self._on_status = on_status
         self._wait_for_handoff = wait_for_handoff
@@ -160,6 +171,11 @@ class Supervisor:
                     allowed_domains=self._allowed_domains,
                     fps=self._fps,
                     convert_mp4=self._convert_mp4,
+                    narrate=self._narrate,
+                    narration_engine=self._narration_engine,
+                    narration_overrides=self._narration_overrides,
+                    tts_voice=self._tts_voice,
+                    tts_style=self._tts_style,
                     on_event=self._forward_event,
                 )
                 repairer = RepairService(
@@ -216,6 +232,9 @@ class Supervisor:
                             "retakes": tracker.retakes,
                             "video_webm": replay_result.video_webm_path,
                             "video_mp4": replay_result.video_mp4_path,
+                            "audio_mp3": replay_result.audio_mp3_path,
+                            "timestamps": replay_result.timestamps_path,
+                            "srt": replay_result.srt_path,
                         },
                     )
                 )

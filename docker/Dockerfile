@@ -14,8 +14,9 @@ RUN pip install --upgrade pip && pip install -r /app/backend/requirements.lock
 
 COPY backend /app/backend
 COPY evals /app/evals
+COPY gemini_audio_pipeline /app/gemini_audio_pipeline
 
-RUN pip install --no-deps -e /app/backend
+RUN pip install --no-deps -e /app/gemini_audio_pipeline -e /app/backend
 
 EXPOSE 8000
 

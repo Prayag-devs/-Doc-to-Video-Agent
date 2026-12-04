@@ -1,6 +1,17 @@
-import { useState, type FormEvent } from "react";
-import { createRun } from "../api/client";
-import type { RunDetail, RunOptions } from "../types";
+import { useEffect, useState, type FormEvent } from "react";
+import { createRun, listTtsVoices } from "../api/client";
+import type { RunDetail, RunOptions, TtsVoiceInfo } from "../types";
+
+const FALLBACK_VOICES: TtsVoiceInfo[] = [
+  { name: "Kore", gender: "Female", language_codes: ["en-US"] },
+  { name: "Puck", gender: "Male", language_codes: ["en-US"] },
+  { name: "Charon", gender: "Male", language_codes: ["en-US"] },
+  { name: "Aoede", gender: "Female", language_codes: ["en-US"] },
+  { name: "Fenrir", gender: "Male", language_codes: ["en-US"] },
+  { name: "Leda", gender: "Female", language_codes: ["en-US"] },
+  { name: "Orus", gender: "Male", language_codes: ["en-US"] },
+  { name: "Zephyr", gender: "Female", language_codes: ["en-US"] },
+];
 
 interface NewRunFormProps {
   onCreated: (run: RunDetail) => void;
@@ -22,8 +33,29 @@ export function NewRunForm({ onCreated }: NewRunFormProps) {
   const [convertMp4, setConvertMp4] = useState(true);
   const [useStub, setUseStub] = useState(true);
   const [provider, setProvider] = useState<"jev" | "openai" | "stub">("stub");
+  const [narrate, setNarrate] = useState(false);
+  const [ttsModel, setTtsModel] = useState("gemini-3.8-flash-tts");
+  const [ttsVoice, setTtsVoice] = useState("Kore");
+  const [ttsStyle, setTtsStyle] = useState("clear, calm, professional software walkthrough");
+  const [voices, setVoices] = useState<TtsVoiceInfo[]>(FALLBACK_VOICES);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!narrate) return;
+    let cancelled = false;
+    void listTtsVoices()
+      .then((res) => {
+        if (cancelled) return;
+        if (res.voices?.length) setVoices(res.voices);
+      })
+      .catch(() => {
+        // Keep built-in fallback list when backend is offline or stubbed
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [narrate]);
 
   const handleAddCred = () => {
     setCreds((prev) => [...prev, { key: "", value: "" }]);
@@ -52,10 +84,18 @@ export function NewRunForm({ onCreated }: NewRunFormProps) {
       }
       const options: Partial<RunOptions> = {
         fps,
-        convert_mp4: convertMp4,
+        convert_mp4: convertMp4 || narrate,
         use_stub: useStub,
         decision_provider: provider,
         headless: true,
+        narrate,
+        ...(narrate
+          ? {
+              tts_model: ttsModel,
+              tts_voice: ttsVoice,
+              tts_style: ttsStyle.trim() || null,
+            }
+          : {}),
       };
       const run = await createRun({
         targetUrl: targetUrl.trim(),
@@ -237,6 +277,81 @@ export function NewRunForm({ onCreated }: NewRunFormProps) {
           />
           Use Offline Stubs
         </label>
+      </div>
+
+      <div className="rounded-xl border border-slate-800 bg-slate-950/50 p-4 space-y-3">
+        <label className="flex items-center justify-between gap-3">
+          <div>
+            <span className="block text-sm font-medium text-slate-200">
+              Manual Voice Narration (Gemini 3.8 TTS)
+            </span>
+            <span className="block text-xs text-slate-400">
+              Syncs AI voiceover directly onto the MP4 video and exports separate MP3 + JSON/SRT timestamps.
+            </span>
+          </div>
+          <input
+            aria-label="Enable Manual Narration"
+            type="checkbox"
+            checked={narrate}
+            onChange={(e) => {
+              const checked = e.target.checked;
+              setNarrate(checked);
+              if (checked) setConvertMp4(true);
+            }}
+            className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-blue-600"
+          />
+        </label>
+
+        {narrate && (
+          <div className="grid gap-3 pt-2 md:grid-cols-3">
+            <div>
+              <label htmlFor="opt-tts-model" className="block text-xs font-medium text-slate-300">
+                TTS Model
+              </label>
+              <select
+                id="opt-tts-model"
+                value={ttsModel}
+                onChange={(e) => setTtsModel(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
+              >
+                <option value="gemini-3.8-flash-tts">gemini-3.8-flash-tts (Studio)</option>
+                <option value="gemini-3.8-flash-lite-tts">gemini-3.8-flash-lite-tts (Fast/Lite)</option>
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="opt-tts-voice" className="block text-xs font-medium text-slate-300">
+                Voice
+              </label>
+              <select
+                id="opt-tts-voice"
+                value={ttsVoice}
+                onChange={(e) => setTtsVoice(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
+              >
+                {voices.map((v) => (
+                  <option key={v.name} value={v.name}>
+                    {v.name}
+                    {v.gender ? ` (${v.gender})` : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="opt-tts-style" className="block text-xs font-medium text-slate-300">
+                Delivery Style
+              </label>
+              <input
+                id="opt-tts-style"
+                type="text"
+                value={ttsStyle}
+                onChange={(e) => setTtsStyle(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
+              />
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="flex justify-end">

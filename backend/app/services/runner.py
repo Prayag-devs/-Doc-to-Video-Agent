@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from gemini_audio_pipeline import TTSEngine
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
@@ -39,6 +40,7 @@ from app.services.browser import BrowserService
 from app.services.decision_client import DecisionClient, StubDecisionClient
 from app.services.doc_parser import parse_document
 from app.services.jev_client import JevClient
+from app.services.narration import create_tts_engine
 from app.services.openai_client import OpenAIDecisionsClient, OpenAIResponsesClient
 from app.services.secrets import SecretVault
 from app.services.storage import ArtifactStorage
@@ -131,12 +133,14 @@ class AsyncioRunExecutor(RunExecutor):
         storage: ArtifactStorage,
         decision_client_factory: Callable[[RunOptions], DecisionClient] | None = None,
         planner_factory: Callable[[RunOptions], Planner] | None = None,
+        tts_engine_factory: Callable[[RunOptions], TTSEngine] | None = None,
     ) -> None:
         self._settings = settings
         self._session_factory = session_factory
         self._storage = storage
         self._decision_client_factory = decision_client_factory
         self._planner_factory = planner_factory
+        self._tts_engine_factory = tts_engine_factory
         self._runtimes: dict[str, _RunRuntime] = {}
 
     def _get_or_create_runtime(self, run_id: str) -> _RunRuntime:
@@ -263,6 +267,23 @@ class AsyncioRunExecutor(RunExecutor):
                 }
             )
             record.plan_json = updated.model_dump(mode="json")
+            if (
+                update.narrate is not None
+                or update.tts_model is not None
+                or update.tts_voice is not None
+                or update.tts_style is not None
+            ):
+                current_opts = RunOptions.model_validate(record.options_json or {})
+                opt_updates: dict[str, object] = {}
+                if update.narrate is not None:
+                    opt_updates["narrate"] = update.narrate
+                if update.tts_model is not None:
+                    opt_updates["tts_model"] = update.tts_model or None
+                if update.tts_voice is not None:
+                    opt_updates["tts_voice"] = update.tts_voice or None
+                if update.tts_style is not None:
+                    opt_updates["tts_style"] = update.tts_style or None
+                record.options_json = current_opts.model_copy(update=opt_updates).model_dump(mode="json")
             record.updated_at = datetime.now(UTC)
             await session.commit()
             return updated
@@ -384,6 +405,7 @@ class AsyncioRunExecutor(RunExecutor):
             return rt.resume_payload or HandoffResumeRequest()
 
         try:
+            narration_engine = self._build_tts_engine(options) if options.narrate else None
             async with BrowserService(
                 viewport_width=self._settings.viewport_width,
                 viewport_height=self._settings.viewport_height,
@@ -403,7 +425,12 @@ class AsyncioRunExecutor(RunExecutor):
                         max_retakes=self._settings.max_retakes,
                     ),
                     fps=options.fps or self._settings.screencast_fps,
-                    convert_mp4=options.convert_mp4,
+                    convert_mp4=options.convert_mp4 or options.narrate,
+                    narrate=options.narrate,
+                    narration_engine=narration_engine,
+                    narration_overrides=options.narration_script,
+                    tts_voice=options.tts_voice or self._settings.gemini_tts_voice,
+                    tts_style=options.tts_style or self._settings.gemini_tts_style,
                     on_event=_on_event,
                     on_status=_on_status,
                     wait_for_handoff=_wait_for_handoff,
@@ -553,6 +580,11 @@ class AsyncioRunExecutor(RunExecutor):
                 model=self._settings.jev_model,
             )
         return StubDecisionClient()
+
+    def _build_tts_engine(self, options: RunOptions) -> TTSEngine:
+        if self._tts_engine_factory is not None:
+            return self._tts_engine_factory(options)
+        return create_tts_engine(self._settings, options)
 
     def _normalize_handoff_urls(
         self, run_id: str, handoff: HandoffInfo, artifact_dir: Path

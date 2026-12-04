@@ -42,6 +42,19 @@ class Settings(BaseSettings):
     fallback_model: str = Field(default="gpt-6.1-terra", validation_alias="FALLBACK_MODEL")
     decisions_model: str = Field(default="gpt-6-luna", validation_alias="DECISIONS_MODEL")
 
+    # Gemini TTS Narration
+    gemini_api_key: SecretStr | None = Field(default=None, validation_alias="GEMINI_API_KEY")
+    gemini_tts_model: str = Field(default="gemini-3.8-flash-tts", validation_alias="GEMINI_TTS_MODEL")
+    gemini_tts_voice: str = Field(default="Kore", validation_alias="GEMINI_TTS_VOICE")
+    gemini_tts_style: str = Field(
+        default="clear, calm, professional software walkthrough",
+        validation_alias="GEMINI_TTS_STYLE",
+    )
+    gemini_tts_cache_dir: Path = Field(
+        default=Path("./storage/tts_cache"),
+        validation_alias="GEMINI_TTS_CACHE_DIR",
+    )
+
     # Storage & Database
     database_url: str = Field(default="sqlite+aiosqlite:///./data/doc2video.db", validation_alias="DATABASE_URL")
     artifact_dir: Path = Field(default=Path("./artifacts"), validation_alias="ARTIFACT_DIR")
@@ -105,6 +118,8 @@ class Settings(BaseSettings):
             register_global_secret(self.typesafe_api_key.get_secret_value())
         if self.openai_api_key is not None:
             register_global_secret(self.openai_api_key.get_secret_value())
+        if self.gemini_api_key is not None:
+            register_global_secret(self.gemini_api_key.get_secret_value())
 
     @property
     def thresholds(self) -> Thresholds:
@@ -124,6 +139,10 @@ class Settings(BaseSettings):
     def resolved_openai_key(self) -> str | None:
         """Return plain OpenAI API key string when set (do not log)."""
         return self.openai_api_key.get_secret_value() if self.openai_api_key else None
+
+    def resolved_gemini_key(self) -> str | None:
+        """Return plain Gemini API key string when set (do not log)."""
+        return self.gemini_api_key.get_secret_value() if self.gemini_api_key else None
 
 
 def get_settings() -> Settings:

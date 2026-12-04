@@ -64,6 +64,11 @@ class RunOptions(BaseModel):
     headless: bool = True
     decision_provider: Literal["jev", "openai", "stub"] | None = None
     auto_start: bool = False
+    narrate: bool = False
+    narration_script: dict[str, str] = Field(default_factory=dict)
+    tts_model: str | None = None
+    tts_voice: str | None = None
+    tts_style: str | None = None
 
 
 class RunCreateRequest(BaseModel):
@@ -92,11 +97,24 @@ class StepLogEntry(BaseModel):
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
+ArtifactKind = Literal[
+    "video_webm",
+    "video_mp4",
+    "audio_mp3",
+    "audio_wav",
+    "timestamps",
+    "screenshot",
+    "storyboard",
+    "report",
+    "trace",
+]
+
+
 class ArtifactInfo(BaseModel):
     """Metadata and download path for a generated run artifact."""
 
     name: str
-    kind: Literal["video_webm", "video_mp4", "screenshot", "storyboard", "report", "trace"]
+    kind: ArtifactKind
     path: str
     url: str
     size_bytes: int = 0

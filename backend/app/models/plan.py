@@ -41,6 +41,7 @@ class PlanStep(BaseModel):
     critical: bool = True
     confirmed: bool = False
     chapter_title: str | None = None
+    narration_text: str | None = None
 
 
 class Plan(BaseModel):
@@ -62,3 +63,7 @@ class PlanUpdateRequest(BaseModel):
     steps: list[PlanStep]
     requires_auth: bool | None = None
     notes: str | None = None
+    narrate: bool | None = None
+    tts_model: str | None = None
+    tts_voice: str | None = None
+    tts_style: str | None = None

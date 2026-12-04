@@ -9,11 +9,13 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 
-from app.api.deps import get_executor, get_storage
+from app.api.deps import get_app_settings, get_executor, get_storage
 from app.core.allowlist import PolicyViolationError
+from app.core.config import Settings
 from app.models.plan import Plan, PlanUpdateRequest
 from app.models.run import HandoffResumeRequest, RunCreateRequest, RunDetail, RunOptions
 from app.services.doc_parser import UnsupportedDocumentError
+from app.services.narration import list_gemini_voices
 from app.services.runner import RunExecutor, RunNotFoundError, RunStateError
 from app.services.storage import ArtifactNotFoundError, ArtifactStorage
 
@@ -76,6 +78,19 @@ async def create_run(
 async def list_runs(executor: Annotated[RunExecutor, Depends(get_executor)]) -> list[RunDetail]:
     """List recent doc-to-video runs."""
     return await executor.list_runs()
+
+
+@router.get("/voices")
+async def get_tts_voices(
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> dict[str, Any]:
+    """Return available Gemini 3.8 TTS voices (or curated offline defaults)."""
+    return {
+        "default_model": settings.gemini_tts_model,
+        "default_voice": settings.gemini_tts_voice,
+        "default_style": settings.gemini_tts_style,
+        "voices": list_gemini_voices(settings),
+    }
 
 
 @router.get("/{run_id}", response_model=RunDetail)
@@ -160,10 +175,19 @@ async def get_artifact(
     except ArtifactNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     media_type, _ = mimetypes.guess_type(str(resolved))
-    if resolved.suffix.lower() == ".webm":
+    suffix = resolved.suffix.lower()
+    if suffix == ".webm":
         media_type = "video/webm"
-    elif resolved.suffix.lower() == ".mp4":
+    elif suffix == ".mp4":
         media_type = "video/mp4"
+    elif suffix == ".mp3":
+        media_type = "audio/mpeg"
+    elif suffix == ".wav":
+        media_type = "audio/wav"
+    elif suffix == ".srt":
+        media_type = "text/plain; charset=utf-8"
+    elif suffix == ".json":
+        media_type = "application/json"
     return FileResponse(path=resolved, media_type=media_type or "application/octet-stream", filename=resolved.name)
 
 

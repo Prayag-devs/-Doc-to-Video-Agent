@@ -58,6 +58,12 @@ class StoryboardCompiler:
             p_step = plan_by_id.get(t_step.plan_step_id)
             chapter_title = (p_step.chapter_title if p_step else None) or t_step.title
             chapter_desc = p_step.intent if p_step else t_step.title
+            raw_narration = p_step.narration_text if p_step else None
+            narration_text = (
+                vault.redact(raw_narration)
+                if (vault is not None and raw_narration is not None)
+                else raw_narration
+            )
 
             sb_steps.append(
                 StoryboardStep(
@@ -68,6 +74,7 @@ class StoryboardCompiler:
                     description=f"Chapter: {chapter_title}",
                     chapter_title=chapter_title,
                     chapter_description=chapter_desc,
+                    narration_text=narration_text,
                     wait_after_ms=400,
                     critical=False,
                     confirmed=True,

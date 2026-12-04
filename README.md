@@ -35,7 +35,12 @@ npm install
 ```
 
 ### Environment
-Copy `.env.example` to `.env` and fill in `TYPESAFE_API_KEY` and `OPENAI_API_KEY` for live runs (leave unset to run offline with stub clients).
+Copy `.env.example` to `.env` and fill in `TYPESAFE_API_KEY` and `OPENAI_API_KEY` for live runs (leave unset to run offline with stub clients). Set `GEMINI_API_KEY` when using optional **Manual Voice Narration** (`gemini-3.8-flash-tts` / `gemini-3.8-flash-lite-tts`).
+
+## Voice Narration (Gemini 3.8 TTS + Audio Sync)
+
+- Standalone module: [`gemini_audio_pipeline/`](gemini_audio_pipeline/) (`GeminiTTSEngine`, `AudioTimelineTracker`, `export_timeline_audio`, `mux_audio_with_video`).
+- Manual narration in the Doc2Video UI/API (`options.narrate = true` + optional per-step `narration_text`) pre-synthesizes all clips **before** `page.screencast.start(...)`, holds step transitions until voice clips complete, muxes the synced track directly into MP4, and exports separate downloadable MP3 + `_timestamps.json` + `.srt` subtitle files.
 
 ## Running
 

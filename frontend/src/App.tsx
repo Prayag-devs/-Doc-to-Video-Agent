@@ -5,7 +5,7 @@ import { LiveRunView } from "./components/LiveRunView";
 import { NewRunForm } from "./components/NewRunForm";
 import { PlanEditor } from "./components/PlanEditor";
 import { ResultView } from "./components/ResultView";
-import type { Plan, RunDetail } from "./types";
+import type { Plan, RunDetail, RunOptions } from "./types";
 
 type TabMode = "new" | "plan" | "live" | "result";
 
@@ -39,11 +39,12 @@ export function App() {
     setTab("plan");
   };
 
-  const handlePlanSaved = (updatedPlan: Plan) => {
+  const handlePlanSaved = (updatedPlan: Plan, updatedOptions?: Partial<RunOptions>) => {
     if (!activeRun) return;
     queryClient.setQueryData<RunDetail>(["run", activeRun.id], {
       ...activeRun,
       plan: updatedPlan,
+      options: updatedOptions ? { ...activeRun.options, ...updatedOptions } : activeRun.options,
     });
   };
 
@@ -154,6 +155,7 @@ export function App() {
             <PlanEditor
               runId={activeRun.id}
               plan={activeRun.plan}
+              options={activeRun.options}
               onPlanSaved={handlePlanSaved}
               onStarted={handleStarted}
             />

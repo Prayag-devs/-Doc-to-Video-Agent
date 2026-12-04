@@ -1,4 +1,11 @@
-import type { Plan, PlanStep, RunDetail, RunOptions } from "../types";
+import type {
+  NarrationTimestampsPayload,
+  Plan,
+  PlanStep,
+  RunDetail,
+  RunOptions,
+  TtsVoicesResponse,
+} from "../types";
 
 const BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "";
 
@@ -49,16 +56,40 @@ export async function getRun(runId: string): Promise<RunDetail> {
   return requestJson<RunDetail>(`/runs/${encodeURIComponent(runId)}`);
 }
 
+export interface PlanNarrationOptions {
+  narrate?: boolean;
+  tts_model?: string | null;
+  tts_voice?: string | null;
+  tts_style?: string | null;
+}
+
 export async function updatePlan(
   runId: string,
   steps: PlanStep[],
-  notes?: string | null
+  notes?: string | null,
+  narration?: PlanNarrationOptions
 ): Promise<Plan> {
   return requestJson<Plan>(`/runs/${encodeURIComponent(runId)}/plan`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ steps, notes: notes ?? null }),
+    body: JSON.stringify({
+      steps,
+      notes: notes ?? null,
+      ...(narration ?? {}),
+    }),
   });
+}
+
+export async function listTtsVoices(): Promise<TtsVoicesResponse> {
+  return requestJson<TtsVoicesResponse>("/runs/voices");
+}
+
+export async function fetchNarrationTimestamps(pathOrUrl: string): Promise<NarrationTimestampsPayload> {
+  const res = await fetch(artifactUrl(pathOrUrl));
+  if (!res.ok) {
+    throw new Error(`${res.status} ${res.statusText}`);
+  }
+  return (await res.json()) as NarrationTimestampsPayload;
 }
 
 export async function startRun(runId: string): Promise<RunDetail> {

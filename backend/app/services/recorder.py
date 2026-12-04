@@ -6,10 +6,19 @@ import asyncio
 import contextlib
 import inspect
 import shutil
-from collections.abc import Awaitable, Callable, Sequence
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from gemini_audio_pipeline import (
+    AudioClip,
+    AudioTimelineTracker,
+    FFmpegMuxError,
+    TTSEngine,
+    export_timeline_audio,
+    mux_audio_with_video,
+)
 from playwright.async_api import Page
 from pydantic import BaseModel, Field
 
@@ -18,6 +27,7 @@ from app.core.logging import get_logger, log_context
 from app.models.run import EventType, SSEEventMessage
 from app.models.storyboard import Storyboard, StoryboardStep
 from app.services.browser import BrowserService, resolve_locator
+from app.services.narration import build_narration_steps
 from app.services.secrets import SecretVault
 
 logger = get_logger("recorder")
@@ -45,6 +55,9 @@ class ReplayResult(BaseModel):
     success: bool
     video_webm_path: str | None = None
     video_mp4_path: str | None = None
+    audio_mp3_path: str | None = None
+    timestamps_path: str | None = None
+    srt_path: str | None = None
     report_path: str | None = None
     outcomes: list[ReplayStepOutcome] = Field(default_factory=list)
     failed_step: StoryboardStep | None = None
@@ -63,6 +76,11 @@ class ReplayRecorder:
         fps: int = 30,
         quality: int = 90,
         convert_mp4: bool = False,
+        narrate: bool = False,
+        narration_engine: TTSEngine | None = None,
+        narration_overrides: Mapping[str, str] | None = None,
+        tts_voice: str | None = None,
+        tts_style: str | None = None,
         on_event: EventSink | None = None,
     ) -> None:
         self._browser = browser
@@ -71,6 +89,11 @@ class ReplayRecorder:
         self._fps = fps
         self._quality = quality
         self._convert_mp4 = convert_mp4
+        self._narrate = narrate
+        self._narration_engine = narration_engine
+        self._narration_overrides = dict(narration_overrides or {})
+        self._tts_voice = tts_voice
+        self._tts_style = tts_style
         self._on_event = on_event
 
     async def replay(
@@ -86,7 +109,46 @@ class ReplayRecorder:
         output_dir.mkdir(parents=True, exist_ok=True)
         webm_path = output_dir / f"{take_name}.webm"
         mp4_path = output_dir / f"{take_name}.mp4"
+        mp3_path = output_dir / f"{take_name}_narration.mp3"
+        timestamps_path = output_dir / f"{take_name}_timestamps.json"
+        srt_path = output_dir / f"{take_name}_subtitles.srt"
         report_path = output_dir / f"{take_name}_report.json"
+
+        steps = sorted(storyboard.steps, key=lambda s: s.order)
+        start_idx = 1 if (steps and steps[0].action == "goto") else 0
+
+        tracker: AudioTimelineTracker | None = None
+        clips_by_step_id: dict[int, AudioClip] = {}
+        sb_to_narration_id: dict[str, int] = {}
+        narration_titles: dict[int, str] = {}
+        narrated_on_chapters = True
+
+        if self._narrate and self._narration_engine is not None and record_video:
+            narration_board = (
+                storyboard.model_copy(update={"steps": steps[start_idx:]})
+                if start_idx > 0
+                else storyboard
+            )
+            prep = build_narration_steps(
+                narration_board,
+                vault=self._vault,
+                overrides=self._narration_overrides,
+                style=self._tts_style,
+                voice=self._tts_voice,
+            )
+            if prep.tracker_steps:
+                tracker = AudioTimelineTracker(self._narration_engine)
+                clips_by_step_id = await asyncio.to_thread(
+                    tracker.prepare_step_audio,
+                    prep.tracker_steps,
+                    output_dir / "_tts_clips",
+                )
+                sb_to_narration_id = prep.storyboard_to_narration_id
+                narration_titles = {
+                    int(item["step_id"]): str(item.get("title") or f"Step {item['step_id']}")
+                    for item in prep.tracker_steps
+                }
+                narrated_on_chapters = prep.narrated_on_chapters
 
         context = await self._browser.new_context(
             storage_state=storage_state  # type: ignore[arg-type]
@@ -100,14 +162,10 @@ class ReplayRecorder:
             page = await context.new_page()
             await self._browser.register_popup_handlers(page)
 
-            steps = sorted(storyboard.steps, key=lambda s: s.order)
-            start_idx = 0
-
             # Start recording ONLY after the first page has loaded
-            if steps and steps[0].action == "goto":
+            if start_idx == 1:
                 first_step = steps[0]
                 await self._execute_step(storyboard.run_id, page, first_step, output_dir, outcomes)
-                start_idx = 1
             else:
                 initial_url = validate_url_allowed(storyboard.target_url, self._allowed_domains)
                 await page.goto(initial_url, wait_until="domcontentloaded")
@@ -121,6 +179,8 @@ class ReplayRecorder:
                     quality=self._quality,
                 )
                 screencast_active = True
+                if tracker is not None:
+                    tracker.start_clock()
                 await page.screencast.show_actions(
                     cursor="pointer",
                     position="top-right",
@@ -132,7 +192,31 @@ class ReplayRecorder:
                     },
                 )
 
+            active_narration_id: int | None = None
+            active_narration_start: float | None = None
+
+            async def _finish_active_narration() -> None:
+                nonlocal active_narration_id, active_narration_start
+                if active_narration_id is not None and active_narration_start is not None and tracker is not None:
+                    clip = clips_by_step_id[active_narration_id]
+                    wait_ms = tracker.calculate_post_action_wait_ms(
+                        active_narration_start,
+                        clip.duration_ms,
+                    )
+                    if wait_ms > 0:
+                        await page.wait_for_timeout(wait_ms)
+                active_narration_id = None
+                active_narration_start = None
+
             for step in steps[start_idx:]:
+                nar_id = sb_to_narration_id.get(step.id) if tracker is not None else None
+                if nar_id is not None and tracker is not None:
+                    await _finish_active_narration()
+                    clip = clips_by_step_id[nar_id]
+                    active_narration_start = time.monotonic()
+                    active_narration_id = nar_id
+                    tracker.mark_step_start(nar_id, clip, title=narration_titles.get(nar_id))
+
                 with log_context(run_id=storyboard.run_id, step_id=step.id):
                     try:
                         await self._execute_step(storyboard.run_id, page, step, output_dir, outcomes)
@@ -160,6 +244,12 @@ class ReplayRecorder:
                             overall_error = redacted_err
                             break
                         logger.warning("Non-critical replay step %s failed: %s", step.id, redacted_err)
+
+                if not narrated_on_chapters and nar_id is not None and failed_step is None:
+                    await _finish_active_narration()
+
+            if failed_step is None:
+                await _finish_active_narration()
         finally:
             if screencast_active:
                 with contextlib.suppress(Exception):
@@ -168,16 +258,43 @@ class ReplayRecorder:
 
         produced_webm = str(webm_path) if record_video and webm_path.exists() else None
         produced_mp4: str | None = None
-        if produced_webm is not None and self._convert_mp4:
-            converted = await transcode_webm_to_mp4(webm_path, mp4_path)
-            if converted is not None:
-                produced_mp4 = str(converted)
+        produced_mp3: str | None = None
+        produced_timestamps: str | None = None
+        produced_srt: str | None = None
+
+        if tracker is not None and tracker.audio_events:
+            await asyncio.to_thread(tracker.export_timestamps_json, timestamps_path)
+            produced_timestamps = str(timestamps_path)
+            await asyncio.to_thread(tracker.export_srt, srt_path)
+            produced_srt = str(srt_path)
+            try:
+                await asyncio.to_thread(export_timeline_audio, tracker.audio_events, mp3_path)
+                if mp3_path.exists():
+                    produced_mp3 = str(mp3_path)
+            except (FFmpegMuxError, OSError) as exc:
+                logger.warning("Failed to export standalone narration MP3: %s", exc)
+
+        if produced_webm is not None:
+            if tracker is not None and tracker.audio_events:
+                try:
+                    await asyncio.to_thread(mux_audio_with_video, webm_path, tracker.audio_events, mp4_path)
+                    if mp4_path.exists():
+                        produced_mp4 = str(mp4_path)
+                except (FFmpegMuxError, OSError) as exc:
+                    logger.warning("Failed to mux narration audio onto MP4; falling back to silent MP4: %s", exc)
+            if produced_mp4 is None and (self._convert_mp4 or self._narrate):
+                converted = await transcode_webm_to_mp4(webm_path, mp4_path)
+                if converted is not None:
+                    produced_mp4 = str(converted)
 
         result = ReplayResult(
             run_id=storyboard.run_id,
             success=failed_step is None and overall_error is None,
             video_webm_path=produced_webm,
             video_mp4_path=produced_mp4,
+            audio_mp3_path=produced_mp3,
+            timestamps_path=produced_timestamps,
+            srt_path=produced_srt,
             report_path=str(report_path),
             outcomes=outcomes,
             failed_step=failed_step,

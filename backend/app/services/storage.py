@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from pathlib import Path
 
-from app.models.run import ArtifactInfo
+from app.models.run import ArtifactInfo, ArtifactKind
 
 
 class ArtifactNotFoundError(FileNotFoundError):
@@ -96,12 +96,20 @@ def _sanitize_segment(seg: str) -> str:
     return cleaned
 
 
-def _classify_artifact(rel: str) -> str | None:
+def _classify_artifact(rel: str) -> ArtifactKind | None:
     lower = rel.lower()
+    if lower.startswith("_tts_clips/"):
+        return None
     if lower.endswith(".webm"):
         return "video_webm"
     if lower.endswith(".mp4"):
         return "video_mp4"
+    if lower.endswith(".mp3"):
+        return "audio_mp3"
+    if lower.endswith(".wav"):
+        return "audio_wav"
+    if lower.endswith("timestamps.json") or lower.endswith(".srt"):
+        return "timestamps"
     if lower.endswith(".png") or lower.endswith(".jpg") or lower.endswith(".jpeg"):
         return "screenshot"
     if lower.endswith("storyboard.json"):

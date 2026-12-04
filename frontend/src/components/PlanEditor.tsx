@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import { startRun, updatePlan } from "../api/client";
-import type { Plan, PlanActionHint, PlanStep, RunDetail } from "../types";
+import type { Plan, PlanActionHint, PlanStep, RunDetail, RunOptions } from "../types";
 
 interface PlanEditorProps {
   runId: string;
   plan: Plan;
-  onPlanSaved: (updated: Plan) => void;
+  options?: RunOptions;
+  onPlanSaved: (updated: Plan, updatedOptions?: Partial<RunOptions>) => void;
   onStarted: (run: RunDetail) => void;
 }
 
@@ -20,9 +21,16 @@ const ACTION_HINTS: PlanActionHint[] = [
   "assert",
 ];
 
-export function PlanEditor({ runId, plan, onPlanSaved, onStarted }: PlanEditorProps) {
+export function PlanEditor({ runId, plan, options, onPlanSaved, onStarted }: PlanEditorProps) {
   const [steps, setSteps] = useState<PlanStep[]>(plan.steps);
   const [notes, setNotes] = useState<string>(plan.notes ?? "");
+  const [narrate, setNarrate] = useState<boolean>(options?.narrate ?? false);
+  const [ttsModel, setTtsModel] = useState<string>(options?.tts_model ?? "gemini-3.8-flash-tts");
+  const [ttsVoice, setTtsVoice] = useState<string>(options?.tts_voice ?? "Kore");
+  const [ttsStyle, setTtsStyle] = useState<string>(
+    options?.tts_style ?? "clear, calm, professional software walkthrough"
+  );
+  const [narrationTouched, setNarrationTouched] = useState(false);
   const [saving, setSaving] = useState(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -32,6 +40,14 @@ export function PlanEditor({ runId, plan, onPlanSaved, onStarted }: PlanEditorPr
     setSteps(plan.steps);
     setNotes(plan.notes ?? "");
   }, [plan]);
+
+  useEffect(() => {
+    if (!options) return;
+    setNarrate(options.narrate ?? false);
+    setTtsModel(options.tts_model ?? "gemini-3.8-flash-tts");
+    setTtsVoice(options.tts_voice ?? "Kore");
+    setTtsStyle(options.tts_style ?? "clear, calm, professional software walkthrough");
+  }, [options]);
 
   const updateStepField = <K extends keyof PlanStep>(index: number, key: K, value: PlanStep[K]) => {
     setSteps((prev) => prev.map((s, idx) => (idx === index ? { ...s, [key]: value } : s)));
@@ -63,13 +79,26 @@ export function PlanEditor({ runId, plan, onPlanSaved, onStarted }: PlanEditorPr
     );
   };
 
+  const buildNarrationPayload = () => {
+    if (options === undefined && !narrationTouched && !narrate) {
+      return undefined;
+    }
+    return {
+      narrate,
+      tts_model: ttsModel,
+      tts_voice: ttsVoice,
+      tts_style: ttsStyle.trim() || null,
+    };
+  };
+
   const handleSave = async () => {
     setError(null);
     setSavedNotice(null);
     setSaving(true);
     try {
-      const updated = await updatePlan(runId, steps, notes);
-      onPlanSaved(updated);
+      const narrationPayload = buildNarrationPayload();
+      const updated = await updatePlan(runId, steps, notes, narrationPayload);
+      onPlanSaved(updated, narrationPayload);
       setSavedNotice("Plan changes saved.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save plan");
@@ -82,8 +111,9 @@ export function PlanEditor({ runId, plan, onPlanSaved, onStarted }: PlanEditorPr
     setError(null);
     setStarting(true);
     try {
-      const updated = await updatePlan(runId, steps, notes);
-      onPlanSaved(updated);
+      const narrationPayload = buildNarrationPayload();
+      const updated = await updatePlan(runId, steps, notes, narrationPayload);
+      onPlanSaved(updated, narrationPayload);
       const started = await startRun(runId);
       onStarted(started);
     } catch (err) {
@@ -169,6 +199,75 @@ export function PlanEditor({ runId, plan, onPlanSaved, onStarted }: PlanEditorPr
           {savedNotice}
         </div>
       )}
+
+      <div className="rounded-xl border border-slate-800 bg-slate-950/50 p-4 space-y-3">
+        <label className="flex items-center justify-between gap-3">
+          <div>
+            <span className="block text-sm font-medium text-slate-200">
+              Voice Narration (Manual Gemini 3.8 TTS)
+            </span>
+            <span className="block text-xs text-slate-400">
+              Bakes synced narration directly into MP4 and generates downloadable MP3 + timestamp files.
+            </span>
+          </div>
+          <input
+            aria-label="Enable Voice Narration"
+            type="checkbox"
+            checked={narrate}
+            onChange={(e) => {
+              setNarrate(e.target.checked);
+              setNarrationTouched(true);
+            }}
+            className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-blue-600"
+          />
+        </label>
+
+        {narrate && (
+          <div className="grid gap-3 pt-1 md:grid-cols-3">
+            <div>
+              <label className="block text-xs text-slate-400">TTS Model</label>
+              <select
+                aria-label="Plan TTS Model"
+                value={ttsModel}
+                onChange={(e) => {
+                  setTtsModel(e.target.value);
+                  setNarrationTouched(true);
+                }}
+                className="mt-1 w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-sm text-white"
+              >
+                <option value="gemini-3.8-flash-tts">gemini-3.8-flash-tts</option>
+                <option value="gemini-3.8-flash-lite-tts">gemini-3.8-flash-lite-tts</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs text-slate-400">Voice</label>
+              <input
+                aria-label="Plan TTS Voice"
+                type="text"
+                value={ttsVoice}
+                onChange={(e) => {
+                  setTtsVoice(e.target.value);
+                  setNarrationTouched(true);
+                }}
+                className="mt-1 w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-sm text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-400">Delivery Style</label>
+              <input
+                aria-label="Plan TTS Style"
+                type="text"
+                value={ttsStyle}
+                onChange={(e) => {
+                  setTtsStyle(e.target.value);
+                  setNarrationTouched(true);
+                }}
+                className="mt-1 w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-sm text-white"
+              />
+            </div>
+          </div>
+        )}
+      </div>
 
       <div className="space-y-3">
         {steps.map((step, idx) => (
@@ -266,6 +365,18 @@ export function PlanEditor({ runId, plan, onPlanSaved, onStarted }: PlanEditorPr
                 value={step.expected_outcome}
                 onChange={(e) => updateStepField(idx, "expected_outcome", e.target.value)}
                 className="mt-1 w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-sm text-white"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-400">Narration Script (Optional)</label>
+              <input
+                aria-label={`Step ${idx + 1} narration`}
+                type="text"
+                value={step.narration_text ?? ""}
+                onChange={(e) => updateStepField(idx, "narration_text", e.target.value || null)}
+                placeholder={step.intent || step.title}
+                className="mt-1 w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-sm text-white placeholder:text-slate-600"
               />
             </div>
           </div>

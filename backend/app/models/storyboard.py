@@ -57,6 +57,7 @@ class StoryboardStep(BaseModel):
     description: str = ""
     chapter_title: str | None = None
     chapter_description: str | None = None
+    narration_text: str | None = None
     locator: StructuredLocator | None = None
     value: str | None = None
     url: str | None = None
