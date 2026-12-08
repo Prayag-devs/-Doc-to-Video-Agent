@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, TypeVar
 
 import httpx2
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, BadRequestError
 from pydantic import BaseModel
 
 from app.models.decisions import (
@@ -43,7 +43,8 @@ class OpenAIDecisionsClient(DecisionClient):
         model: str = "gpt-6-luna",
         base_url: str | None = None,
         http_client: httpx2.AsyncClient | None = None,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 120.0,
+        max_retries: int = 1,
     ) -> None:
         self.model_name = model
         self._client = AsyncOpenAI(
@@ -51,6 +52,7 @@ class OpenAIDecisionsClient(DecisionClient):
             base_url=base_url,
             http_client=http_client,
             timeout=timeout_seconds,
+            max_retries=max_retries,
         )
 
     async def aclose(self) -> None:
@@ -204,13 +206,15 @@ class OpenAIResponsesClient:
         api_key: str,
         base_url: str | None = None,
         http_client: httpx2.AsyncClient | None = None,
-        timeout_seconds: float = 60.0,
+        timeout_seconds: float = 120.0,
+        max_retries: int = 1,
     ) -> None:
         self._client = AsyncOpenAI(
             api_key=api_key,
             base_url=base_url,
             http_client=http_client,
             timeout=timeout_seconds,
+            max_retries=max_retries,
         )
 
     async def parse_structured(
@@ -220,14 +224,25 @@ class OpenAIResponsesClient:
         instructions: str,
         input_items: str | list[dict[str, Any]],
         response_model: type[ParsedModelT],
+        reasoning_effort: str | None = "low",
     ) -> ParsedModelT:
         """Invoke Responses API with strict structured Pydantic output."""
-        response = await self._client.responses.parse(
-            model=model,
-            instructions=instructions,
-            input=input_items,  # type: ignore[arg-type]
-            text_format=response_model,
-        )
+        parse_kwargs: dict[str, Any] = {
+            "model": model,
+            "instructions": instructions,
+            "input": input_items,
+            "text_format": response_model,
+        }
+        if reasoning_effort:
+            parse_kwargs["reasoning"] = {"effort": reasoning_effort}
+        try:
+            response = await self._client.responses.parse(**parse_kwargs)
+        except BadRequestError as exc:
+            if "reasoning" in parse_kwargs and "reasoning" in str(exc).lower():
+                parse_kwargs.pop("reasoning", None)
+                response = await self._client.responses.parse(**parse_kwargs)
+            else:
+                raise
         parsed = response.output_parsed
         if parsed is None:
             raise ValueError("OpenAI Responses API returned empty output_parsed.")

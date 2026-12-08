@@ -28,10 +28,26 @@ class ParsedDocument(BaseModel):
     lines: list[str] = Field(default_factory=list)
     page_count: int = 1
     word_count: int = 0
+    line_count: int = 0
+    section_count: int = 1
+    has_conditions: bool = False
     is_complex: bool = False
 
 
-def parse_document(data: bytes, filename: str) -> ParsedDocument:
+_CONDITIONAL_RE = re.compile(
+    r"\b(?:if\b.+\bthen\b|otherwise\b|when\s+empty|unless\b|in\s+case\b|if\s+already\b)",
+    re.IGNORECASE,
+)
+
+
+def parse_document(
+    data: bytes,
+    filename: str,
+    *,
+    complex_page_threshold: int = 3,
+    complex_word_threshold: int = 800,
+    complex_line_threshold: int = 25,
+) -> ParsedDocument:
     """Parse PDF, DOCX, MD, or TXT bytes into a normalized ParsedDocument."""
     suffix = Path(filename).suffix.lower().lstrip(".")
     if suffix == "markdown":
@@ -54,7 +70,16 @@ def parse_document(data: bytes, filename: str) -> ParsedDocument:
     cleaned_text = "\n".join(normalized_lines)
     title = _infer_title(normalized_lines, filename)
     word_count = len(re.findall(r"\S+", cleaned_text))
-    is_complex = page_count > 3 or word_count > 800 or len(normalized_lines) > 25
+    heading_count = sum(1 for line in normalized_lines if line.startswith("#"))
+    section_count = max(1, heading_count)
+    has_conditions = bool(_CONDITIONAL_RE.search(cleaned_text))
+    is_complex = (
+        page_count > complex_page_threshold
+        or word_count > complex_word_threshold
+        or len(normalized_lines) > complex_line_threshold
+        or section_count > 2
+        or has_conditions
+    )
 
     return ParsedDocument(
         filename=filename,
@@ -64,6 +89,9 @@ def parse_document(data: bytes, filename: str) -> ParsedDocument:
         lines=normalized_lines,
         page_count=page_count,
         word_count=word_count,
+        line_count=len(normalized_lines),
+        section_count=section_count,
+        has_conditions=has_conditions,
         is_complex=is_complex,
     )
 

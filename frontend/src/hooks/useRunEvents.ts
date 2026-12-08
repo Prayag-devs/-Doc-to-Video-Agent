@@ -4,6 +4,10 @@ import type { SSEEventMessage, SSEEventType } from "../types";
 const EVENT_TYPES: SSEEventType[] = [
   "run.status",
   "plan.ready",
+  "plan.adapted",
+  "app.discovered",
+  "perf.metric",
+  "chapter.completed",
   "step.started",
   "step.decision",
   "step.action",
@@ -28,7 +32,7 @@ export function useRunEvents(runId: string | null, enabled: boolean): UseRunEven
   const [latestScreenshot, setLatestScreenshot] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!runId || !enabled) {
+    if (!runId || !enabled || typeof EventSource === "undefined") {
       setConnected(false);
       return;
     }

@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     """Application configuration loaded from environment variables and `.env`."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(Path(__file__).resolve().parents[3] / ".env", ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
@@ -38,9 +38,18 @@ class Settings(BaseSettings):
     # OpenAI
     openai_api_key: SecretStr | None = Field(default=None, validation_alias="OPENAI_API_KEY")
     planner_model: str = Field(default="gpt-6.2-sol", validation_alias="PLANNER_MODEL")
-    complex_planner_model: str = Field(default="gpt-6.2-astra", validation_alias="COMPLEX_PLANNER_MODEL")
+    basic_planner_fallback_model: str = Field(
+        default="gpt-6-luna", validation_alias="BASIC_PLANNER_FALLBACK_MODEL"
+    )
+    complex_planner_model: str = Field(default="gpt-6.2-sol", validation_alias="COMPLEX_PLANNER_MODEL")
     fallback_model: str = Field(default="gpt-6.1-terra", validation_alias="FALLBACK_MODEL")
     decisions_model: str = Field(default="gpt-6-luna", validation_alias="DECISIONS_MODEL")
+
+    # Complexity & Performance Routing Thresholds
+    complex_page_threshold: int = Field(default=3, ge=1, validation_alias="COMPLEX_PAGE_THRESHOLD")
+    complex_word_threshold: int = Field(default=800, ge=1, validation_alias="COMPLEX_WORD_THRESHOLD")
+    complex_line_threshold: int = Field(default=25, ge=1, validation_alias="COMPLEX_LINE_THRESHOLD")
+    slow_network_ms_threshold: int = Field(default=1500, ge=100, validation_alias="SLOW_NETWORK_MS_THRESHOLD")
 
     # Gemini TTS Narration
     gemini_api_key: SecretStr | None = Field(default=None, validation_alias="GEMINI_API_KEY")
@@ -87,10 +96,11 @@ class Settings(BaseSettings):
 
     # Budgets
     max_attempts_per_step: int = Field(default=3, ge=1, validation_alias="MAX_ATTEMPTS_PER_STEP")
-    max_steps_per_run: int = Field(default=50, ge=1, validation_alias="MAX_STEPS_PER_RUN")
-    max_run_seconds: int = Field(default=600, ge=10, validation_alias="MAX_RUN_SECONDS")
+    max_steps_per_run: int = Field(default=150, ge=1, validation_alias="MAX_STEPS_PER_RUN")
+    max_run_seconds: int = Field(default=1200, ge=10, validation_alias="MAX_RUN_SECONDS")
     max_cost_usd: float = Field(default=2.0, ge=0.0, validation_alias="MAX_COST_USD")
     max_retakes: int = Field(default=2, ge=0, validation_alias="MAX_RETAKES")
+    max_replans: int = Field(default=10, ge=0, validation_alias="MAX_REPLANS")
 
     # Offline / Stub toggle
     use_stub_clients: bool = Field(default=False, validation_alias="USE_STUB_CLIENTS")

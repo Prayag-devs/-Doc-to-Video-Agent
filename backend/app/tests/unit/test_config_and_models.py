@@ -39,6 +39,8 @@ def test_settings_load_from_env_and_calibration_override(
     settings = Settings(_env_file=None)
     assert settings.jev_model == "jev-1.14.0"
     assert settings.planner_model == "gpt-6.2-sol"
+    assert settings.basic_planner_fallback_model == "gpt-6-luna"
+    assert settings.complex_planner_model == "gpt-6.2-sol"
     assert settings.fallback_model == "gpt-6.1-terra"
     assert settings.allowed_domains == ["example.com", "localhost"]
     assert settings.resolved_typesafe_key() == "ts_test_123456789"
@@ -88,6 +90,11 @@ def test_budget_tracker_limits() -> None:
     assert tracker.record_retake() == 1
     with pytest.raises(BudgetExceededError):
         tracker.record_retake()
+
+    replan_tracker = BudgetTracker(budgets=Budgets(max_replans=1))
+    assert replan_tracker.record_replan() == 1
+    with pytest.raises(BudgetExceededError):
+        replan_tracker.record_replan()
 
     expired = BudgetTracker(budgets=Budgets(max_run_seconds=1), started_at=time.monotonic() - 2.0)
     with pytest.raises(BudgetExceededError):

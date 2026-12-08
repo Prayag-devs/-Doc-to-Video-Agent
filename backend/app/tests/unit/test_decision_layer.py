@@ -266,3 +266,46 @@ async def test_stub_decision_client_selects_expected_ref_and_popup() -> None:
     assert res.answers["popup_present"].noul >= 0.70
     assert isinstance(res.answers["target_present"], NoulResult)
     assert res.answers["target_present"].noul >= 0.70
+
+
+@pytest.mark.asyncio
+async def test_jev_client_scales_oversized_1080p_image_before_sending() -> None:
+    sent_sizes: list[tuple[int, int]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raw = request.content
+        png_idx = raw.find(b"\x89PNG\r\n\x1a\n")
+        assert png_idx != -1
+        png_end = raw.find(b"\r\n--", png_idx)
+        png_slice = raw[png_idx:png_end] if png_end != -1 else raw[png_idx:]
+        with PILImage.open(io.BytesIO(png_slice)) as im:
+            sent_sizes.append(im.size)
+        return httpx2.Response(
+            200,
+            json={
+                "model": "jev-1.14.0",
+                "usage": {"input_tokens": 50, "output_tokens": 5},
+                "answers": {
+                    "rescue": {
+                        "type": "box",
+                        "box": {"top": 0.1, "bottom": 0.2, "left": 0.1, "right": 0.2},
+                        "confidence": 0.9,
+                    }
+                },
+            },
+        )
+
+    sdk_http = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    client = JevClient(api_key="ts_test_key", model="jev-1.14.0", sdk_http_client=sdk_http)
+    img_1080p = validate_decision_image("viewport", _make_image_bytes("PNG", (1920, 1080)))
+    try:
+        res = await client.decide(
+            state={"image": "viewport"},
+            questions={"rescue": BoxQuestion(instructions="Find Login", image_name="viewport")},
+            images=[img_1080p],
+        )
+    finally:
+        await client.aclose()
+
+    assert sent_sizes == [(1280, 720)]
+    assert isinstance(res.answers["rescue"], BoxResult)

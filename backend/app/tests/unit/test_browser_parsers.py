@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from app.services.browser import build_ref_criteria, parse_aria_snapshot, parse_normalized_locator
+from app.services.browser import (
+    build_ref_criteria,
+    compact_aria_snapshot,
+    parse_aria_snapshot,
+    parse_normalized_locator,
+)
 
 
 def test_parse_aria_snapshot_ai_mode_with_and_without_boxes() -> None:
@@ -63,3 +68,60 @@ def test_parse_normalized_locator_handles_chaining_nth_and_iframes() -> None:
 
     with pytest.raises((SyntaxError, ValueError)):
         parse_normalized_locator("__import__('os').system('echo nope')")
+
+
+def test_build_ref_criteria_excludes_containers_and_annotates_unnamed_inputs() -> None:
+    modal_snap = """- dialog "Add Customer" [ref=e10]:
+  - heading "Add Customer" [ref=e11]
+  - text: Customer Name
+  - textbox [ref=e12]:
+    - /placeholder: Enter name
+  - button "Save Customer" [ref=e13]
+"""
+    nodes = parse_aria_snapshot(modal_snap)
+    fill_criteria = build_ref_criteria(nodes, action_hint="fill")
+    assert "e10" not in fill_criteria
+    assert "e11" not in fill_criteria
+    assert "e13" not in fill_criteria
+    assert "e12" in fill_criteria
+    assert "Customer Name" in (fill_criteria["e12"] or "")
+
+    login_snap = """- generic [ref=e1]:
+  - text: Email
+  - textbox [ref=e18]
+  - text: Password
+  - textbox [ref=e21]
+  - button [ref=e22] [cursor=pointer]
+  - button "Login" [ref=e28] [cursor=pointer]
+"""
+    login_nodes = parse_aria_snapshot(login_snap)
+    click_criteria = build_ref_criteria(login_nodes, action_hint="click")
+    assert next(iter(click_criteria.keys())) == "e28"
+    assert "unnamed" in (click_criteria["e22"] or "")
+
+
+def test_compact_aria_snapshot_keeps_modal_and_stops_adjacent_field_bleed() -> None:
+    padding_rows = "\n".join(f'  - row "Row {i}" [ref=e{i + 100}]:\n    - button "Edit {i}" [ref=e{i + 500}]' for i in range(180))
+    snap = (
+        f"- generic [ref=e1]:\n{padding_rows}\n"
+        '- dialog "Add Customer" [ref=e900]:\n'
+        '  - text: Customer Name *\n'
+        '  - textbox [ref=e901]\n'
+        '  - text: Customer Code *\n'
+        '  - textbox [ref=e902]\n'
+        '  - button "Save Customer" [ref=e903]\n'
+    )
+    compacted = compact_aria_snapshot(snap, max_chars=4_000)
+    assert len(compacted) <= 4_000
+    assert 'dialog "Add Customer"' in compacted
+    assert 'button "Save Customer"' in compacted
+
+    nodes = parse_aria_snapshot(snap)
+    fill_criteria = build_ref_criteria(nodes, action_hint="fill")
+    assert "Customer Name" in (fill_criteria["e901"] or "")
+    assert "Customer Code" in (fill_criteria["e902"] or "")
+    assert "Customer Name" not in (fill_criteria["e902"] or "")
+
+    click_criteria = build_ref_criteria(nodes, action_hint="click", max_choices=20)
+    assert "e903" in click_criteria
+    assert next(iter(click_criteria.keys())) == "e903"

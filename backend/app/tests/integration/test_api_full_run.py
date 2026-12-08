@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
@@ -137,3 +138,94 @@ async def test_full_run_through_fastapi_and_sse_with_zero_secret_leakage(tmp_pat
                 assert secret_pw.encode("utf-8") not in db_file.read_bytes()
                 for json_art in (artifact_dir / run_id).rglob("*.json"):
                     assert secret_pw not in json_art.read_text(encoding="utf-8")
+
+                # Verify model_info is populated on RunDetail
+                assert detail["model_info"] is not None
+                assert detail["model_info"]["decision_provider"] == "stub"
+
+                # Verify retry is rejected (409) when run is completed
+                bad_retry = await client.post(f"/runs/{run_id}/retry")
+                assert bad_retry.status_code == 409
+
+                # Create a run, cancel it, then retry it via POST /runs/{id}/retry
+                c2_resp = await client.post(
+                    "/runs",
+                    json={
+                        "target_url": f"{server.base_url}/settings",
+                        "doc_text": '# Retry Flow\n1. Fill "Retry Corp" into Display Name\n2. Click "Save Settings"\n',
+                        "options": {"fps": 30, "use_stub": True, "headless": True},
+                    },
+                )
+                assert c2_resp.status_code == 201
+                retry_id = c2_resp.json()["id"]
+                cancel_resp = await client.post(f"/runs/{retry_id}/cancel")
+                assert cancel_resp.status_code == 200
+                assert cancel_resp.json()["status"] == "cancelled"
+
+                retry_resp = await client.post(f"/runs/{retry_id}/retry")
+                assert retry_resp.status_code == 200
+                async with client.stream("GET", f"/runs/{retry_id}/events", timeout=60.0) as retry_sse:
+                    assert retry_sse.status_code == 200
+                    lines2 = [line async for line in retry_sse.aiter_lines()]
+                assert "event: run.completed" in "\n".join(lines2)
+
+                # Create a run using only agent_prompt and refine it via POST /runs/{id}/prompt
+                prompt_run_resp = await client.post(
+                    "/runs",
+                    json={
+                        "target_url": f"{server.base_url}/settings",
+                        "options": {
+                            "fps": 30,
+                            "use_stub": True,
+                            "headless": True,
+                            "test_environment": True,
+                            "agent_prompt": "1. Enter Contact Name\n2. Click \"Save Settings\"",
+                        },
+                    },
+                )
+                assert prompt_run_resp.status_code == 201, prompt_run_resp.text
+                prompt_run_id = prompt_run_resp.json()["id"]
+                assert len(prompt_run_resp.json()["plan"]["missing_data_step_ids"]) >= 1
+
+                td_resp = await client.post(
+                    f"/runs/{prompt_run_id}/prompt",
+                    json={"prompt": "", "use_agent_test_data": True},
+                )
+                assert td_resp.status_code == 200
+                td_plan = td_resp.json()
+                assert td_plan["test_data_applied"] is True
+                assert td_plan["missing_data_step_ids"] == []
+                assert td_plan["steps"][0]["input_value"] not in {None, "", "Sample entry"}
+
+                refine_resp = await client.post(
+                    f"/runs/{prompt_run_id}/prompt",
+                    json={"prompt": 'Set Contact Name to "Custom QA Contact"', "use_agent_test_data": False},
+                )
+                assert refine_resp.status_code == 200
+                assert refine_resp.json()["steps"][0]["input_value"] == "Custom QA Contact"
+
+                # Pause, Resume, and active Cancel lifecycle
+                ctrl_resp = await client.post(
+                    "/runs",
+                    json={
+                        "target_url": f"{server.base_url}/settings",
+                        "doc_text": '# Pause Flow\n1. Fill "Pause Demo" into Display Name\n2. Click "Save Settings"\n',
+                        "options": {"fps": 30, "use_stub": True, "headless": True},
+                    },
+                )
+                assert ctrl_resp.status_code == 201
+                ctrl_id = ctrl_resp.json()["id"]
+                assert (await client.post(f"/runs/{ctrl_id}/start")).status_code == 200
+
+                pause_resp = await client.post(f"/runs/{ctrl_id}/pause")
+                assert pause_resp.status_code == 200
+                assert pause_resp.json()["status"] == "paused"
+
+                resume_resp = await client.post(f"/runs/{ctrl_id}/resume", json={})
+                assert resume_resp.status_code == 200
+                assert resume_resp.json()["status"] in {"exploring", "compiling", "recording", "completed"}
+
+                await asyncio.sleep(0.05)
+                active_cancel = await client.post(f"/runs/{ctrl_id}/cancel")
+                assert active_cancel.status_code == 200
+                assert active_cancel.json()["status"] == "cancelled"

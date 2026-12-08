@@ -10,7 +10,9 @@ import httpx2
 import pytest
 from docx import Document as DocxDocument
 
-from app.agents.planner import OpenAIPlanner, StubPlanner
+from app.agents.planner import OpenAIPlanner, StubPlanner, _postprocess_plan
+from app.models.plan import AmbiguityFlag, PlanStep
+from app.services.app_discovery import AppDiscoveryMap, DiscoveredRoute
 from app.services.doc_parser import UnsupportedDocumentError, parse_document
 from app.services.openai_client import OpenAIResponsesClient
 
@@ -201,3 +203,603 @@ async def test_openai_planner_structured_output_and_no_raw_secrets_sent() -> Non
     assert plan.model_used == "gpt-6.2-sol"
     assert len(plan.steps) == 2
     assert plan.steps[1].input_value == "{{secret:password}}"
+
+
+@pytest.mark.asyncio
+async def test_openai_planner_fallback_and_complex_whole_app_escalation() -> None:
+    requested_models: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = str(body["model"])
+        requested_models.append(model)
+        if model == "gpt-6-luna":
+            return httpx2.Response(400, json={"error": {"message": "unsupported for responses"}})
+
+        if "chapters" in json.dumps(body.get("text", {})):
+            payload: dict[str, Any] = {
+                "doc_title": "Whole App Walkthrough",
+                "requires_auth": False,
+                "chapters": [
+                    {
+                        "chapter_id": "chap-dash",
+                        "chapter_title": "Dashboard",
+                        "route_url": "http://127.0.0.1:8000/dashboard",
+                        "goal": "Review workspace",
+                        "source_excerpt": "Open Dashboard",
+                    },
+                    {
+                        "chapter_id": "chap-settings",
+                        "chapter_title": "Settings",
+                        "route_url": "http://127.0.0.1:8000/settings",
+                        "goal": "Save display name",
+                        "source_excerpt": "Add Acme at once",
+                    },
+                ],
+                "notes": "Expanded whole app",
+            }
+        else:
+            payload = {
+                "doc_title": "Settings Flow",
+                "requires_auth": False,
+                "steps": [
+                    {
+                        "id": "s1",
+                        "order": 1,
+                        "title": "Fill Display Name at once",
+                        "intent": "Add Acme Corp at once",
+                        "target_description": "Display Name",
+                        "action_hint": "fill",
+                        "input_value": "Acme Corp",
+                        "expected_outcome": "Display Name filled",
+                        "critical": True,
+                        "confirmed": True,
+                        "input_mode": "fill_at_once",
+                    }
+                ],
+                "ambiguities": [],
+                "notes": None,
+            }
+        return httpx2.Response(
+            200,
+            json={
+                "id": "resp_ok",
+                "object": "response",
+                "created_at": 1700000000,
+                "model": model,
+                "status": "completed",
+                "output": [
+                    {
+                        "id": "msg_ok",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": json.dumps(payload), "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 20, "output_tokens": 10, "total_tokens": 30},
+            },
+        )
+
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    resp_client = OpenAIResponsesClient(api_key="sk-test-key", http_client=http_client)
+    planner = OpenAIPlanner(
+        resp_client,
+        default_model="gpt-6-luna",
+        basic_fallback_model="gpt-6.2-sol",
+        complex_model="gpt-6.2-astra",
+    )
+    try:
+        # 1. Basic task tries gpt-6-luna, gracefully falls back to gpt-6.2-sol if rejected
+        basic_doc = parse_document(b"# Quick\n1. Click Save\n", "quick.md")
+        basic_plan = await planner.build_plan(basic_doc, target_url="http://127.0.0.1:8000")
+        assert requested_models == ["gpt-6-luna", "gpt-6.2-sol"]
+        assert basic_plan.model_used == "gpt-6.2-sol"
+
+        # 2. Whole-app mode with >3 routes escalates to gpt-6.2-astra hierarchical chunked planning
+        requested_models.clear()
+        app_map = AppDiscoveryMap(
+            base_url="http://127.0.0.1:8000",
+            routes=[
+                DiscoveredRoute(url=f"http://127.0.0.1:8000/r{i}", path=f"/r{i}", title=f"Route {i}")
+                for i in range(4)
+            ],
+            avg_load_ms=1800,
+            overall_performance_tier="slow",
+        )
+        whole_plan = await planner.build_plan(
+            basic_doc,
+            target_url="http://127.0.0.1:8000",
+            app_map=app_map,
+            workflow_scope="whole_app",
+        )
+        assert all(m == "gpt-6.2-astra" for m in requested_models)
+        assert whole_plan.model_used == "gpt-6.2-astra"
+        assert whole_plan.workflow_scope == "whole_app"
+        assert len(whole_plan.steps) == 2
+        assert whole_plan.steps[0].chapter_id == "chap-dash"
+        assert whole_plan.steps[1].input_mode == "fill_at_once"
+    finally:
+        await resp_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_stub_planner_detects_fill_at_once_chapters_and_whole_app_map() -> None:
+    md = (
+        "# App Tour\n"
+        "## Dashboard\n"
+        '1. Add "Acme Corp" into Project Name at once\n'
+        "## Settings\n"
+        '2. Click "Save Settings"\n'
+    )
+    doc = parse_document(md.encode("utf-8"), "tour.md")
+    planner = StubPlanner()
+    plan = await planner.build_plan(doc, target_url="http://127.0.0.1:8000")
+    assert plan.steps[0].input_mode == "fill_at_once"
+    assert plan.steps[0].chapter_title == "Dashboard"
+    assert plan.steps[0].chapter_id == "chap-1"
+    assert plan.steps[1].chapter_title == "Settings"
+    assert plan.steps[1].chapter_id == "chap-2"
+
+    empty_doc = parse_document(b"# Whole App\n", "whole.md")
+    app_map = AppDiscoveryMap(
+        base_url="http://127.0.0.1:8000",
+        routes=[
+            DiscoveredRoute(url="http://127.0.0.1:8000/dashboard", path="/dashboard", title="Dashboard", load_ms=2200, performance_tier="slow"),
+            DiscoveredRoute(url="http://127.0.0.1:8000/settings", path="/settings", title="Settings", load_ms=120, performance_tier="fast"),
+        ],
+        avg_load_ms=1160,
+        overall_performance_tier="slow",
+    )
+    whole_plan = await planner.build_plan(
+        empty_doc,
+        target_url="http://127.0.0.1:8000",
+        app_map=app_map,
+        workflow_scope="whole_app",
+    )
+    assert [s.action_hint for s in whole_plan.steps] == ["goto", "wait_for", "goto"]
+
+
+@pytest.mark.asyncio
+async def test_test_environment_missing_data_notification_and_prompt_refinement() -> None:
+    steps = [
+        PlanStep(
+            id="step-1",
+            order=1,
+            title="Enter Contact Name",
+            intent="Fill Contact Name",
+            target_description="Contact Name",
+            action_hint="fill",
+            input_value="Sample entry",
+            expected_outcome="Contact entered",
+        ),
+        PlanStep(
+            id="step-2",
+            order=2,
+            title="Delete Customer",
+            intent="Delete test customer",
+            target_description="Delete Customer",
+            action_hint="click",
+            expected_outcome="Customer deleted",
+        ),
+    ]
+    raw_ambs = [
+        AmbiguityFlag(
+            step_id="enter-contact-name",
+            severity="blocking",
+            message="The guide provides no contact person details and remaining tool values are not specified.",
+            suggestion="Supply details before creating record.",
+        )
+    ]
+    post_plan = _postprocess_plan(
+        plan_id="plan-test-env",
+        target_url="http://127.0.0.1:8000",
+        doc_title="Customer Flow",
+        requires_auth=False,
+        steps=steps,
+        ambiguities=raw_ambs,
+        notes=None,
+        model_used="gpt-6-luna",
+        test_environment=True,
+    )
+    # Missing-data blocker is downgraded to warning in test_environment, while irreversible stays blocking.
+    missing_flags = [a for a in post_plan.ambiguities if a.kind == "missing_data"]
+    assert len(missing_flags) == 1
+    assert missing_flags[0].severity == "warning"
+    assert "step-1" in post_plan.missing_data_step_ids
+    irrev_flags = [a for a in post_plan.ambiguities if a.kind == "irreversible"]
+    assert irrev_flags and irrev_flags[0].severity == "blocking"
+
+    planner = StubPlanner()
+    with_test_data = await planner.refine_plan_with_prompt(
+        plan=post_plan,
+        prompt="",
+        use_agent_test_data=True,
+        test_environment=True,
+    )
+    assert with_test_data.test_data_applied is True
+    assert with_test_data.missing_data_step_ids == []
+    assert with_test_data.steps[0].input_value not in {None, "", "Sample entry"}
+    assert all(a.kind != "missing_data" for a in with_test_data.ambiguities)
+
+    prompted = await planner.refine_plan_with_prompt(
+        plan=with_test_data,
+        prompt='Set Contact Name to "Jane Test" and add click "Save Customer"',
+        test_environment=True,
+    )
+    assert prompted.steps[0].input_value == "Jane Test"
+    assert any("Save Customer" in s.target_description for s in prompted.steps)
+
+
+@pytest.mark.asyncio
+async def test_openai_hierarchical_plan_preserves_prompt_across_chapters_and_autofills_test_data() -> None:
+    sent_prompts: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        sent_prompts.append(json.dumps(body))
+        if "chapters" in json.dumps(body.get("text", {})):
+            payload: dict[str, Any] = {
+                "doc_title": "Long Flow",
+                "requires_auth": True,
+                "chapters": [
+                    {"chapter_id": "c1", "chapter_title": "Login", "goal": "Sign in", "source_excerpt": "Login"},
+                    {"chapter_id": "c2", "chapter_title": "Customer", "goal": "Add customer", "source_excerpt": "Add customer"},
+                ],
+                "notes": "Outline",
+            }
+        else:
+            payload = {
+                "doc_title": "Chapter",
+                "requires_auth": True,
+                "steps": [
+                    {
+                        "id": "s1",
+                        "order": 1,
+                        "title": "Enter Contact Email",
+                        "intent": "Fill email",
+                        "target_description": "Contact Email",
+                        "action_hint": "fill",
+                        "input_value": "",
+                        "expected_outcome": "Email entered",
+                        "critical": False,
+                        "confirmed": False,
+                    }
+                ],
+                "ambiguities": [],
+                "notes": None,
+            }
+        return httpx2.Response(
+            200,
+            json={
+                "id": "resp_h",
+                "object": "response",
+                "status": "completed",
+                "output": [
+                    {
+                        "id": "msg_h",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": json.dumps(payload), "annotations": []}],
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 50,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens": 30,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                    "total_tokens": 80,
+                },
+            },
+        )
+
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    resp_client = OpenAIResponsesClient(api_key="sk-test-key", http_client=http_client)
+    planner = OpenAIPlanner(
+        resp_client,
+        default_model="gpt-6-luna",
+        basic_fallback_model="gpt-6.2-sol",
+        complex_model="gpt-6.2-astra",
+    )
+    long_text = "# Long App\n## Chapter 1\n1. Log in\n## Chapter 2\n" + ("Step detail line.\n" * 400)
+    doc = parse_document(long_text.encode("utf-8"), "long.md")
+    try:
+        plan = await planner.build_plan(
+            doc,
+            target_url="http://127.0.0.1:8000/login",
+            agent_prompt="this is test environment, add test data for emails and all",
+            test_environment=True,
+        )
+    finally:
+        await resp_client.aclose()
+
+    assert len(sent_prompts) == 3
+    assert "add test data for emails and all" in sent_prompts[1]
+    assert "add test data for emails and all" in sent_prompts[2]
+    assert "ALREADY logged in from Chapter 1" in sent_prompts[2]
+    assert plan.test_data_applied is True
+    assert all(s.critical is True for s in plan.steps)
+    assert all(s.input_value for s in plan.steps)
+
+
+@pytest.mark.asyncio
+async def test_replan_from_state_keeps_modal_ignores_login_and_preserves_suffix() -> None:
+    captured_prompt = ""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal captured_prompt
+        body = json.loads(request.content.decode("utf-8"))
+        captured_prompt = json.dumps(body)
+        payload = {
+            "doc_title": "Recovery",
+            "requires_auth": False,
+            "steps": [
+                {
+                    "id": "bad-login",
+                    "order": 1,
+                    "title": "Navigate to Login",
+                    "intent": "Re-login",
+                    "target_description": "http://127.0.0.1:8000/login",
+                    "action_hint": "goto",
+                    "expected_outcome": "Login page",
+                    "critical": True,
+                    "confirmed": False,
+                },
+                {
+                    "id": "fix-save",
+                    "order": 2,
+                    "title": "Save Customer",
+                    "intent": "Click Save button in modal",
+                    "target_description": "Save Customer",
+                    "action_hint": "click",
+                    "expected_outcome": "Customer saved",
+                    "critical": True,
+                    "confirmed": True,
+                },
+            ],
+            "ambiguities": [],
+            "notes": None,
+        }
+        return httpx2.Response(
+            200,
+            json={
+                "id": "resp_r",
+                "object": "response",
+                "status": "completed",
+                "output": [
+                    {
+                        "id": "msg_r",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": json.dumps(payload), "annotations": []}],
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 20,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens": 10,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                    "total_tokens": 30,
+                },
+            },
+        )
+
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    resp_client = OpenAIResponsesClient(api_key="sk-test-key", http_client=http_client)
+    planner = OpenAIPlanner(
+        resp_client,
+        default_model="gpt-6-luna",
+        basic_fallback_model="gpt-6.2-sol",
+        complex_model="gpt-6.2-astra",
+    )
+    from app.models.plan import Plan, PlanStep
+
+    plan = Plan(
+        id="p1",
+        target_url="http://127.0.0.1:8000/login",
+        steps=[
+            PlanStep(
+                id="step-16",
+                order=16,
+                title="Save Customer",
+                intent="Save",
+                target_description="Save Customer",
+                action_hint="click",
+                expected_outcome="Customer modal closes",
+            ),
+            PlanStep(
+                id="step-17",
+                order=17,
+                title="Search Customer",
+                intent="Search",
+                target_description="Search",
+                action_hint="fill",
+                input_value="DNK-001",
+                expected_outcome="Search displays customer",
+            ),
+            PlanStep(
+                id="step-18",
+                order=18,
+                title="Open Tool Master",
+                intent="Go Tools",
+                target_description="Tools",
+                action_hint="click",
+                expected_outcome="Tool Master opens",
+            ),
+        ],
+    )
+    large_aria = ("- generic:\n" + ("  - row \"Row item\"\n" * 500)) + '- dialog "Add Customer":\n  - button "Save Customer"\n'
+    try:
+        adapted = await planner.replan_from_state(
+            plan=plan,
+            failed_step=plan.steps[0],
+            current_url="http://127.0.0.1:8000/masters/customers",
+            aria_snapshot=large_aria,
+            error_reason="Modal button obscured",
+            remaining_steps=plan.steps[1:],
+        )
+    finally:
+        await resp_client.aclose()
+
+    assert 'dialog \\"Add Customer\\"' in captured_prompt
+    assert [s.id for s in adapted] == ["fix-save", "step-17", "step-18"]
+
+
+@pytest.mark.asyncio
+async def test_openai_responses_client_retries_without_reasoning_on_bad_request() -> None:
+    seen_reasoning: list[object] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_reasoning.append(body.get("reasoning"))
+        if "reasoning" in body:
+            return httpx2.Response(
+                400,
+                json={"error": {"message": "Unsupported parameter: 'reasoning' is not supported with this model."}},
+            )
+        payload = {
+            "doc_title": "Recovered Flow",
+            "requires_auth": False,
+            "steps": [],
+            "ambiguities": [],
+            "notes": None,
+        }
+        return httpx2.Response(
+            200,
+            json={
+                "id": "resp_retry",
+                "object": "response",
+                "status": "completed",
+                "output": [
+                    {
+                        "id": "msg_retry",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": json.dumps(payload), "annotations": []}],
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 10,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens": 5,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                    "total_tokens": 15,
+                },
+            },
+        )
+
+    from app.agents.planner import _PlannerOutputSchema
+
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    resp_client = OpenAIResponsesClient(api_key="sk-test-key", http_client=http_client)
+    try:
+        parsed = await resp_client.parse_structured(
+            model="gpt-6.2-sol",
+            instructions="Return empty plan",
+            input_items="Test",
+            response_model=_PlannerOutputSchema,
+        )
+    finally:
+        await resp_client.aclose()
+
+    assert seen_reasoning == [{"effort": "low"}, None]
+    assert parsed.doc_title == "Recovered Flow"
+
+
+@pytest.mark.asyncio
+async def test_replan_from_state_filters_assert_steps_and_avoids_verify_loops() -> None:
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        payload = {
+            "doc_title": "Customer Flow",
+            "requires_auth": False,
+            "steps": [
+                {
+                    "id": "verify-only",
+                    "order": 1,
+                    "title": "Verify the Draft Without Editing",
+                    "intent": "Verify without mutating",
+                    "target_description": "Add Customer dialog",
+                    "action_hint": "assert",
+                    "expected_outcome": "Draft verified",
+                    "critical": True,
+                }
+            ],
+            "ambiguities": [],
+            "notes": None,
+        }
+        return httpx2.Response(
+            200,
+            json={
+                "id": "resp_assert_only",
+                "object": "response",
+                "status": "completed",
+                "output": [
+                    {
+                        "id": "msg_assert_only",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": json.dumps(payload), "annotations": []}],
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 10,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens": 5,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                    "total_tokens": 15,
+                },
+            },
+        )
+
+    from app.models.plan import Plan, PlanStep
+
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    resp_client = OpenAIResponsesClient(api_key="sk-test-key", http_client=http_client)
+    planner = OpenAIPlanner(
+        resp_client,
+        default_model="gpt-6-luna",
+        basic_fallback_model="gpt-6.2-sol",
+        complex_model="gpt-6.2-sol",
+    )
+    plan = Plan(
+        id="plan-assert-loop",
+        target_url="http://127.0.0.1:8000/masters/customers",
+        steps=[
+            PlanStep(
+                id="adapt-3-1",
+                order=1,
+                title="Close the Supplier Picker",
+                intent="Close picker",
+                target_description="Add Customer heading",
+                action_hint="click",
+                expected_outcome="Picker closed",
+            ),
+            PlanStep(
+                id="step-23",
+                order=2,
+                title="Save Customer",
+                intent="Save the new customer",
+                target_description="Save Customer button",
+                action_hint="click",
+                expected_outcome="Customer saved",
+            ),
+        ],
+    )
+    try:
+        adapted = await planner.replan_from_state(
+            plan=plan,
+            failed_step=plan.steps[0],
+            current_url="http://127.0.0.1:8000/masters/customers",
+            aria_snapshot='- dialog "Add Customer":\n  - button "Save Customer"\n',
+            error_reason="Verification failed",
+            remaining_steps=plan.steps[1:],
+        )
+    finally:
+        await resp_client.aclose()
+
+    assert [s.id for s in adapted] == ["step-23"]
+

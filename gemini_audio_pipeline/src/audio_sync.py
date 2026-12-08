@@ -32,15 +32,18 @@ class AudioTimelineTracker:
     def __init__(self, tts_engine: TTSEngine) -> None:
         self._tts_engine = tts_engine
         self.recording_start: float | None = None
+        self._offset_ms: int = 0
         self.audio_events: list[tuple[int, Path]] = []
         self.timeline_events: list[AudioTimelineEvent] = []
         self.prepared_clips: dict[int, AudioClip] = {}
 
-    def start_clock(self) -> float:
-        """Capture the monotonic start timestamp of the screen recording."""
+    def start_clock(self, *, offset_ms: int = 0, clear_existing: bool = True) -> float:
+        """Capture the monotonic start timestamp of the screen recording (or chapter segment)."""
         self.recording_start = time.monotonic()
-        self.audio_events.clear()
-        self.timeline_events.clear()
+        self._offset_ms = max(0, int(offset_ms))
+        if clear_existing:
+            self.audio_events.clear()
+            self.timeline_events.clear()
         return self.recording_start
 
     def prepare_step_audio(
@@ -81,7 +84,7 @@ class AudioTimelineTracker:
         """Log `start_ms` relative to `start_clock()` and record `(start_ms, clip.file_path)`."""
         if self.recording_start is None:
             raise RuntimeError("start_clock() must be called before mark_step_start().")
-        start_ms = max(0, int((time.monotonic() - self.recording_start) * 1000))
+        start_ms = self._offset_ms + max(0, int((time.monotonic() - self.recording_start) * 1000))
         self.audio_events.append((start_ms, clip.file_path))
         self.timeline_events.append(
             AudioTimelineEvent(

@@ -43,12 +43,17 @@ async def test_narrated_api_run_exports_muxed_mp4_audio_and_timestamps(tmp_path:
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-                # 1. Voice list endpoint works cleanly offline
+                # 1. Voice list & preview endpoints work cleanly offline
                 voices_resp = await client.get("/runs/voices")
                 assert voices_resp.status_code == 200
                 voices_payload = voices_resp.json()
                 assert voices_payload["default_model"] == "gemini-3.8-flash-tts"
                 assert any(v["name"] == "Kore" for v in voices_payload["voices"])
+
+                preview_resp = await client.get("/runs/voices/preview", params={"voice": "Puck"})
+                assert preview_resp.status_code == 200
+                assert preview_resp.headers["content-type"].startswith("audio/wav")
+                assert preview_resp.content[:4] == b"RIFF"
 
                 # 2. Create run with narration initially off
                 create_resp = await client.post(

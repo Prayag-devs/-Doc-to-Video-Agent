@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import time
 from collections.abc import Mapping, Sequence
@@ -9,6 +10,7 @@ from typing import Any
 
 import httpx
 import httpx2
+from PIL import Image as PILImage
 from typesafe_sdk import AsyncTypeSafeClient, Box, Choice, Image, Noul, NoulCriteria, Score, SystemOneResponse
 from typesafe_sdk._core.errors import TypeSafeError
 
@@ -31,6 +33,9 @@ from app.models.decisions import (
 from app.services.decision_client import DecisionClient, ensure_unique_images, validate_decision_image
 
 DANGER_ZONE_IMAGES_HEADER = "TypeSafe-Danger-Zone-Images"
+DANGER_ZONE_LONG_CONTEXT_HEADER = "TypeSafe-Danger-Zone-Long-Context"
+TYPESAFE_MIN_IMAGE_DIM = 300
+TYPESAFE_MAX_IMAGE_DIM = 1280
 logger = get_logger("jev_client")
 
 
@@ -87,9 +92,9 @@ class JevClient(DecisionClient):
         if not questions:
             raise ValueError("At least one question is required.")
 
-        validated_images = [
-            validate_decision_image(img.name, img.data) for img in ensure_unique_images(images)
-        ]
+        validated_images = _normalize_images_for_typesafe(
+            [validate_decision_image(img.name, img.data) for img in ensure_unique_images(images)]
+        )
         needs_image_header = bool(validated_images) or any(
             isinstance(q, BoxQuestion) for q in questions.values()
         )
@@ -138,14 +143,18 @@ class JevClient(DecisionClient):
                 sdk_questions[name] = Score(instructions=q.instructions, criteria=q.criteria)
 
         assets = {img.name: Image(img.data) for img in images} if images else None
-        extra_headers = {DANGER_ZONE_IMAGES_HEADER: "true"} if needs_image_header else None
+        extra_headers: dict[str, str] = {}
+        if needs_image_header:
+            extra_headers[DANGER_ZONE_IMAGES_HEADER] = "true"
+        if len(json.dumps(state, default=str)) > 20_000:
+            extra_headers[DANGER_ZONE_LONG_CONTEXT_HEADER] = "true"
 
         response: SystemOneResponse = await self._sdk_client.system_one(
             state=state,
             questions=sdk_questions,
             model=self.model_name,
             assets=assets,
-            extra_headers=extra_headers,
+            extra_headers=extra_headers or None,
         )
         latency_ms = (time.perf_counter() - started) * 1000.0
         answers = _map_system_one_answers(response.model_dump(mode="python").get("answers", {}))
@@ -169,6 +178,8 @@ class JevClient(DecisionClient):
         headers: dict[str, str] = {"Authorization": f"Bearer {self._api_key}"}
         if needs_image_header:
             headers[DANGER_ZONE_IMAGES_HEADER] = "true"
+        if len(json.dumps(state, default=str)) > 20_000:
+            headers[DANGER_ZONE_LONG_CONTEXT_HEADER] = "true"
 
         wire_questions = {name: _question_to_wire(q) for name, q in questions.items()}
         body: dict[str, Any] = {
@@ -191,6 +202,8 @@ class JevClient(DecisionClient):
         else:
             resp = await self._httpx_client.post("/v1/systemone", headers=headers, json=body)
 
+        if resp.is_error:
+            logger.warning("TypeSafe httpx request failed (%s): %s", resp.status_code, resp.text[:300])
         resp.raise_for_status()
         payload = resp.json()
         latency_ms = (time.perf_counter() - started) * 1000.0
@@ -204,6 +217,44 @@ class JevClient(DecisionClient):
             output_tokens=usage.get("output_tokens"),
             raw_metadata={"transport": "httpx_fallback"},
         )
+
+
+def _normalize_images_for_typesafe(images: list[DecisionImage]) -> list[DecisionImage]:
+    """Scale oversized (>1280px) or tiny (<300px) screenshots to TypeSafe /v1/systemone limits."""
+    normalized: list[DecisionImage] = []
+    for img in images:
+        w, h = img.width, img.height
+        if TYPESAFE_MIN_IMAGE_DIM <= w <= TYPESAFE_MAX_IMAGE_DIM and TYPESAFE_MIN_IMAGE_DIM <= h <= TYPESAFE_MAX_IMAGE_DIM:
+            normalized.append(img)
+            continue
+
+        scale = 1.0
+        if max(w, h) > TYPESAFE_MAX_IMAGE_DIM:
+            scale = TYPESAFE_MAX_IMAGE_DIM / max(w, h)
+        elif min(w, h) < TYPESAFE_MIN_IMAGE_DIM:
+            scale = TYPESAFE_MIN_IMAGE_DIM / min(w, h)
+            if max(w * scale, h * scale) > TYPESAFE_MAX_IMAGE_DIM:
+                scale = TYPESAFE_MAX_IMAGE_DIM / max(w, h)
+
+        new_w = max(TYPESAFE_MIN_IMAGE_DIM, min(TYPESAFE_MAX_IMAGE_DIM, round(w * scale)))
+        new_h = max(TYPESAFE_MIN_IMAGE_DIM, min(TYPESAFE_MAX_IMAGE_DIM, round(h * scale)))
+
+        with PILImage.open(io.BytesIO(img.data)) as pil_img:
+            resized = pil_img.resize((new_w, new_h), PILImage.Resampling.LANCZOS)
+            out = io.BytesIO()
+            fmt = "PNG" if img.content_type == "image/png" else "JPEG"
+            resized.save(out, format=fmt)
+
+        normalized.append(
+            DecisionImage(
+                name=img.name,
+                data=out.getvalue(),
+                content_type=img.content_type,
+                width=new_w,
+                height=new_h,
+            )
+        )
+    return normalized
 
 
 def _question_to_wire(q: DecisionQuestion) -> dict[str, Any]:

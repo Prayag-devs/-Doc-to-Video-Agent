@@ -52,26 +52,27 @@ export function ResultView({ run }: ResultViewProps) {
 
   return (
     <div className="space-y-6">
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="space-y-4 border border-slate-200 bg-white p-4 sm:p-6 dark:border-[#122030] dark:bg-[#060d15]">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 pb-4 dark:border-[#122030]">
           <div>
-            <span className="text-xs font-semibold uppercase tracking-wider text-emerald-400">
+            <span className="font-mono text-[11px] uppercase tracking-wider text-amber-700 dark:text-[#eab354]">
               Recorded Output
             </span>
-            <h2 className="text-xl font-semibold text-white">
+            <h2 className="mt-1 font-serif text-xl font-normal text-slate-900 dark:text-slate-100">
               {run.plan?.doc_title ?? run.doc_filename}
             </h2>
-            <p className="text-xs text-slate-400">
-              Run {run.id} • Status: <span className="text-slate-200">{run.status}</span>
+            <p className="mt-1 font-mono text-xs text-slate-500 dark:text-slate-400">
+              Run <span className="text-slate-900 dark:text-slate-200">{run.id}</span> &middot; Status:{" "}
+              <span className="text-emerald-700 dark:text-emerald-400">{run.status}</span>
             </p>
           </div>
 
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {webm && (
               <a
                 href={artifactUrl(webm.url)}
                 download={webm.name}
-                className="rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500"
+                className="inline-flex h-9 items-center border border-slate-300 bg-white px-3.5 font-mono text-[11px] font-medium uppercase tracking-wider text-slate-800 transition hover:border-amber-600 dark:border-[#1b2f44] dark:bg-[#050b12] dark:text-slate-200 dark:hover:border-[#eab354]"
               >
                 Download WebM
               </a>
@@ -80,7 +81,7 @@ export function ResultView({ run }: ResultViewProps) {
               <a
                 href={artifactUrl(mp4.url)}
                 download={mp4.name}
-                className="rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+                className="inline-flex h-9 items-center bg-[#eab354] px-3.5 font-mono text-[11px] font-bold uppercase tracking-wider text-[#081018] transition hover:bg-[#f2be66]"
               >
                 Download MP4
               </a>
@@ -89,7 +90,7 @@ export function ResultView({ run }: ResultViewProps) {
               <a
                 href={artifactUrl(audioMp3.url)}
                 download={audioMp3.name}
-                className="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
+                className="inline-flex h-9 items-center bg-emerald-600 px-3.5 font-mono text-[11px] font-bold uppercase tracking-wider text-white transition hover:bg-emerald-700"
               >
                 Download Narration MP3
               </a>
@@ -98,7 +99,7 @@ export function ResultView({ run }: ResultViewProps) {
               <a
                 href={artifactUrl(timestampsJson.url)}
                 download={timestampsJson.name}
-                className="rounded-lg border border-emerald-500/40 bg-emerald-950/60 px-3.5 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-900/60"
+                className="inline-flex h-9 items-center border border-slate-300 bg-white px-3.5 font-mono text-[11px] font-medium uppercase tracking-wider text-slate-800 transition hover:border-amber-600 dark:border-[#1b2f44] dark:bg-[#050b12] dark:text-slate-200 dark:hover:border-[#eab354]"
               >
                 Timestamps JSON
               </a>
@@ -107,7 +108,7 @@ export function ResultView({ run }: ResultViewProps) {
               <a
                 href={artifactUrl(subtitlesSrt.url)}
                 download={subtitlesSrt.name}
-                className="rounded-lg border border-emerald-500/40 bg-emerald-950/60 px-3.5 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-900/60"
+                className="inline-flex h-9 items-center border border-slate-300 bg-white px-3.5 font-mono text-[11px] font-medium uppercase tracking-wider text-slate-800 transition hover:border-amber-600 dark:border-[#1b2f44] dark:bg-[#050b12] dark:text-slate-200 dark:hover:border-[#eab354]"
               >
                 Subtitles SRT
               </a>
@@ -116,7 +117,7 @@ export function ResultView({ run }: ResultViewProps) {
               <a
                 href={artifactUrl(storyboard.url)}
                 download={storyboard.name}
-                className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                className="inline-flex h-9 items-center border border-slate-300 bg-white px-3.5 font-mono text-[11px] font-medium uppercase tracking-wider text-slate-600 transition hover:border-amber-600 dark:border-[#18293b] dark:bg-[#050b12] dark:text-slate-300 dark:hover:border-[#eab354]"
               >
                 Storyboard JSON
               </a>
@@ -125,7 +126,7 @@ export function ResultView({ run }: ResultViewProps) {
               <a
                 href={artifactUrl(report.url)}
                 download={report.name}
-                className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                className="inline-flex h-9 items-center border border-slate-300 bg-white px-3.5 font-mono text-[11px] font-medium uppercase tracking-wider text-slate-600 transition hover:border-amber-600 dark:border-[#18293b] dark:bg-[#050b12] dark:text-slate-300 dark:hover:border-[#eab354]"
               >
                 Step Report JSON
               </a>
@@ -137,28 +138,28 @@ export function ResultView({ run }: ResultViewProps) {
           <video
             controls
             src={artifactUrl(primaryVideo.url)}
-            className="w-full max-h-[540px] rounded-xl border border-slate-800 bg-black"
+            className="aspect-video max-h-[540px] w-full border border-slate-200 bg-black dark:border-[#122030]"
           />
         ) : (
-          <div className="rounded-xl border border-dashed border-slate-700 p-8 text-center text-sm text-slate-400">
+          <div className="border border-dashed border-slate-300 bg-slate-50 p-8 text-center font-mono text-xs text-slate-500 dark:border-[#18293b] dark:bg-[#050b12] dark:text-slate-400">
             No video artifact was produced for this run.
           </div>
         )}
       </div>
 
       {(audioMp3 || timestampsJson || subtitlesSrt) && (
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6 space-y-4">
+        <div className="space-y-4 border border-slate-200 bg-white p-4 sm:p-6 dark:border-[#122030] dark:bg-[#060d15]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h3 className="text-sm font-semibold uppercase tracking-wider text-emerald-400">
-                Separate Narration Audio & Timestamps
+              <h3 className="font-serif text-base font-normal text-slate-900 dark:text-[#eab354]">
+                Separate Narration Audio &amp; Timestamps
               </h3>
-              <p className="text-xs text-slate-400">
+              <p className="mt-1 font-mono text-xs text-slate-500 dark:text-slate-400">
                 Voiceover is muxed into the MP4 video and available separately with synced timestamps.
               </p>
             </div>
             {timestamps && (
-              <span className="rounded-full border border-slate-700 bg-slate-950 px-3 py-1 text-xs text-slate-300">
+              <span className="border border-slate-300 bg-slate-50 px-3 py-1 font-mono text-xs tabular-nums text-slate-700 dark:border-[#18293b] dark:bg-[#050b12] dark:text-slate-300">
                 Timeline: {(timestamps.total_duration_ms / 1000).toFixed(2)}s
               </span>
             )}
@@ -174,31 +175,31 @@ export function ResultView({ run }: ResultViewProps) {
           )}
 
           {timestamps && timestamps.events.length > 0 && (
-            <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/60">
-              <table className="w-full text-left text-xs text-slate-300">
-                <thead className="border-b border-slate-800 text-slate-400">
+            <div className="overflow-x-auto border border-slate-200 bg-white dark:border-[#122030] dark:bg-[#050b12]">
+              <table className="w-full text-left text-xs text-slate-700 dark:text-slate-300">
+                <thead className="border-b border-slate-200 bg-slate-50 font-mono text-[11px] uppercase tracking-wider text-slate-500 dark:border-[#122030] dark:bg-[#08121d] dark:text-slate-400">
                   <tr>
-                    <th className="px-3 py-2 font-medium">Step</th>
-                    <th className="px-3 py-2 font-medium">Start</th>
-                    <th className="px-3 py-2 font-medium">End</th>
-                    <th className="px-3 py-2 font-medium">Duration</th>
-                    <th className="px-3 py-2 font-medium">Transcript</th>
+                    <th className="px-3.5 py-2.5 font-medium">Step</th>
+                    <th className="px-3.5 py-2.5 font-medium">Start</th>
+                    <th className="px-3.5 py-2.5 font-medium">End</th>
+                    <th className="px-3.5 py-2.5 font-medium">Duration</th>
+                    <th className="px-3.5 py-2.5 font-medium">Transcript</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/70">
+                <tbody className="divide-y divide-slate-200 dark:divide-[#122030]">
                   {timestamps.events.map((item) => (
                     <tr key={`${item.step_id}-${item.start_ms}`}>
-                      <td className="px-3 py-2 font-mono text-blue-300">
+                      <td className="px-3.5 py-2.5 font-mono font-medium text-amber-800 dark:text-[#eab354]">
                         #{item.step_id} {item.title}
                       </td>
-                      <td className="px-3 py-2 font-mono">
+                      <td className="px-3.5 py-2.5 font-mono tabular-nums">
                         {item.start_timecode ?? formatMsTimecode(item.start_ms)}
                       </td>
-                      <td className="px-3 py-2 font-mono">
+                      <td className="px-3.5 py-2.5 font-mono tabular-nums">
                         {item.end_timecode ?? formatMsTimecode(item.end_ms)}
                       </td>
-                      <td className="px-3 py-2 font-mono">{item.duration_ms}ms</td>
-                      <td className="px-3 py-2 text-slate-200">{item.text}</td>
+                      <td className="px-3.5 py-2.5 font-mono tabular-nums">{item.duration_ms}ms</td>
+                      <td className="px-3.5 py-2.5 text-slate-800 dark:text-slate-200">{item.text}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -208,32 +209,38 @@ export function ResultView({ run }: ResultViewProps) {
         </div>
       )}
 
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6">
-        <h3 className="mb-4 text-sm font-semibold uppercase tracking-wider text-slate-400">
-          Step Log & Masked Screenshots ({screenshots.length})
+      <div className="border border-slate-200 bg-white p-4 sm:p-6 dark:border-[#122030] dark:bg-[#060d15]">
+        <h3 className="mb-4 font-serif text-base font-normal text-slate-900 dark:text-slate-100">
+          Step Log &amp; Masked Screenshots ({screenshots.length})
         </h3>
-        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {run.steps
             .filter((s) => s.screenshot_url)
             .map((step, idx) => (
               <div
                 key={`${step.step_id}-${idx}`}
-                className="overflow-hidden rounded-xl border border-slate-800 bg-slate-950/80"
+                className="overflow-hidden border border-slate-200 bg-white dark:border-[#122030] dark:bg-[#050b12]"
               >
                 {step.screenshot_url && (
                   <img
                     src={artifactUrl(step.screenshot_url)}
                     alt={step.title}
-                    className="h-44 w-full object-cover border-b border-slate-800"
+                    className="h-44 w-full border-b border-slate-200 bg-slate-50 object-cover dark:border-[#122030] dark:bg-[#060d15]"
                   />
                 )}
-                <div className="p-3 space-y-1">
+                <div className="space-y-1 p-3.5">
                   <div className="flex items-center justify-between text-xs">
-                    <span className="font-mono text-blue-300">{step.phase}</span>
-                    <span className="text-slate-400">{step.status}</span>
+                    <span className="font-mono font-medium text-amber-700 dark:text-[#eab354]">
+                      {step.phase}
+                    </span>
+                    <span className="font-mono text-slate-500 dark:text-slate-400">{step.status}</span>
                   </div>
-                  <p className="text-sm font-medium text-white truncate">{step.title}</p>
-                  {step.action && <p className="text-xs text-slate-400">Action: {step.action}</p>}
+                  <p className="truncate font-serif text-sm text-slate-900 dark:text-slate-100">
+                    {step.title}
+                  </p>
+                  {step.action && (
+                    <p className="font-mono text-xs text-slate-500 dark:text-slate-400">Action: {step.action}</p>
+                  )}
                 </div>
               </div>
             ))}

@@ -20,10 +20,11 @@ class Budgets(BaseModel):
     """Budget configuration for a single doc-to-video run."""
 
     max_attempts_per_step: int = Field(default=3, ge=1)
-    max_steps_per_run: int = Field(default=50, ge=1)
-    max_run_seconds: int = Field(default=600, ge=1)
+    max_steps_per_run: int = Field(default=150, ge=1)
+    max_run_seconds: int = Field(default=1200, ge=1)
     max_cost_usd: float = Field(default=2.0, ge=0.0)
     max_retakes: int = Field(default=2, ge=0)
+    max_replans: int = Field(default=10, ge=0)
 
 
 @dataclass
@@ -35,6 +36,7 @@ class BudgetTracker:
     steps_executed: int = 0
     cost_usd: float = 0.0
     retakes: int = 0
+    replans: int = 0
     step_attempts: dict[str, int] = field(default_factory=dict)
 
     def check_time(self) -> None:
@@ -82,3 +84,13 @@ class BudgetTracker:
                 f"Retake budget exceeded ({self.retakes} > {self.budgets.max_retakes})."
             )
         return self.retakes
+
+    def record_replan(self) -> int:
+        """Increment adaptive re-plan count and enforce max_replans."""
+        self.check_time()
+        self.replans += 1
+        if self.replans > self.budgets.max_replans:
+            raise BudgetExceededError(
+                f"Re-plan budget exceeded ({self.replans} > {self.budgets.max_replans})."
+            )
+        return self.replans

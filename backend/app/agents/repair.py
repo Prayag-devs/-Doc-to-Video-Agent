@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Sequence
 from typing import Any
 
@@ -10,9 +11,10 @@ from app.core.allowlist import validate_url_allowed
 from app.core.logging import get_logger
 from app.models.plan import Plan, PlanStep
 from app.models.storyboard import Storyboard, StoryboardStep
-from app.services.browser import BrowserService, resolve_locator
+from app.services.browser import BrowserService, resolve_locator, select_dropdown_option
 from app.services.compiler import StoryboardCompilationError, patch_storyboard_step
 from app.services.secrets import SecretVault
+from app.services.telemetry import wait_for_ui_ready
 
 logger = get_logger("repair")
 
@@ -69,7 +71,11 @@ class RepairService:
                     break
                 if sb_step.action in {"chapter", "pause"}:
                     continue
-                await _replay_prefix_step(page, sb_step, self._vault, self._allowed_domains)
+                if not sb_step.critical:
+                    with contextlib.suppress(Exception):
+                        await _replay_prefix_step(page, sb_step, self._vault, self._allowed_domains)
+                else:
+                    await _replay_prefix_step(page, sb_step, self._vault, self._allowed_domains)
 
             repaired_trace = await self._explorer.explore_single_step_on_page(
                 run_id=run_id,
@@ -119,19 +125,19 @@ async def _replay_prefix_step(
         return
     if step.locator is None:
         return
+    await wait_for_ui_ready(page, max_wait_ms=2_500)
     loc = resolve_locator(page, step.locator)
+    with contextlib.suppress(Exception):
+        await loc.scroll_into_view_if_needed(timeout=1_500)
     if step.action == "click":
-        await loc.click(timeout=step.timeout_ms)
+        await loc.click(timeout=min(step.timeout_ms, 5_000))
     elif step.action == "fill":
         raw = step.value or ""
         val = vault.resolve_text(raw) if vault.contains_placeholder(raw) else raw
-        await loc.fill(val, timeout=step.timeout_ms)
+        await loc.fill(val, timeout=min(step.timeout_ms, 5_000))
     elif step.action == "select":
         opt = step.value or ""
-        try:
-            await loc.select_option(label=opt, timeout=step.timeout_ms)
-        except Exception:
-            await loc.select_option(value=opt, timeout=step.timeout_ms)
+        await select_dropdown_option(loc, opt, timeout_ms=step.timeout_ms)
     elif step.action == "press":
         await loc.press(step.value or "Enter", timeout=step.timeout_ms)
     elif step.action == "wait_for":

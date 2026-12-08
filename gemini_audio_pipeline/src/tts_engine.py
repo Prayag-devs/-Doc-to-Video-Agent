@@ -36,6 +36,7 @@ class VoiceInfo:
     name: str
     display_name: str | None = None
     voice_type: str | None = None
+    gender: str | None = None
     language_codes: tuple[str, ...] = ()
 
 
@@ -129,11 +130,17 @@ class GeminiTTSEngine:
             lang_single = getattr(voice_obj, "language_code", None)
             if not langs and lang_single:
                 langs = (str(lang_single),)
+            voice_id = (
+                getattr(voice_obj, "id", None)
+                or getattr(voice_obj, "name", None)
+                or getattr(voice_obj, "display_name", "")
+            )
             results.append(
                 VoiceInfo(
-                    name=str(getattr(voice_obj, "name", "")),
+                    name=str(voice_id),
                     display_name=getattr(voice_obj, "display_name", None),
                     voice_type=getattr(voice_obj, "type", None),
+                    gender=getattr(voice_obj, "gender", None),
                     language_codes=tuple(str(x) for x in langs),
                 )
             )

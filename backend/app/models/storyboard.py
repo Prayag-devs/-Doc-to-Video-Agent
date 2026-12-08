@@ -7,6 +7,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.models.plan import InputMode
+from app.services.telemetry import PerformanceTier
+
 StoryboardActionType = Literal[
     "goto",
     "click",
@@ -56,10 +59,12 @@ class StoryboardStep(BaseModel):
     action: StoryboardActionType
     description: str = ""
     chapter_title: str | None = None
+    chapter_id: str | None = None
     chapter_description: str | None = None
     narration_text: str | None = None
     locator: StructuredLocator | None = None
     value: str | None = None
+    input_mode: InputMode = "human_type"
     url: str | None = None
     timeout_ms: int = Field(default=10_000, ge=100)
     wait_after_ms: int = Field(default=300, ge=0)
@@ -94,12 +99,18 @@ class TraceStep(BaseModel):
     chosen_ref: str | None = None
     locator: StructuredLocator | None = None
     input_value: str | None = None
+    input_mode: InputMode = "human_type"
+    chapter_id: str | None = None
     expected_text: str | None = None
     expected_url_contains: str | None = None
     confidence: float | None = None
     used_fallback: bool = False
     verified: bool = False
     verification_score: float | None = None
+    measured_settle_ms: int | None = None
+    network_latency_ms: int | None = None
+    condition_matched: str | None = None
+    performance_tier: PerformanceTier | None = None
     screenshot_path: str | None = None
     error: str | None = None
     critical: bool = True

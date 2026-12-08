@@ -6,6 +6,7 @@ import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from gemini_audio_pipeline import GeminiTTSEngine, StubTTSEngine, TTSEngine, VoiceInfo
@@ -171,3 +172,51 @@ def list_gemini_voices(settings: Settings, *, language_code: list[str] | None = 
         logger.warning("Failed to list Gemini voices dynamically; using curated fallback: %s", exc)
 
     return list(DEFAULT_PREBUILT_VOICES)
+
+
+def synthesize_voice_preview(
+    settings: Settings,
+    *,
+    voice: str = "Kore",
+    model: str | None = None,
+    style: str | None = None,
+) -> Path:
+    """Synthesize a short WAV voice preview via Gemini 3.8 TTS (or StubTTSEngine in stub mode)."""
+    clean_voice = voice.strip() or settings.gemini_tts_voice
+    selected_model = (model or settings.gemini_tts_model).strip() or settings.gemini_tts_model
+    selected_style = (style or settings.gemini_tts_style).strip() or settings.gemini_tts_style
+    preview_dir = settings.gemini_tts_cache_dir / "previews"
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    sample_text = f"Hello, this is the {clean_voice} narration voice preview."
+
+    if settings.use_stub_clients:
+        clip = StubTTSEngine().synthesize(
+            step_id=1,
+            text=sample_text,
+            output_dir=preview_dir,
+            style=selected_style,
+            voice=clean_voice,
+        )
+        return Path(clip.file_path)
+
+    api_key = settings.resolved_gemini_key()
+    if not api_key:
+        raise RuntimeError(
+            "GEMINI_API_KEY is not configured in .env. Add your key in .env to preview live Gemini TTS voices."
+        )
+
+    engine = GeminiTTSEngine(
+        api_key=api_key,
+        model=selected_model,
+        default_voice=clean_voice,
+        default_style=selected_style,
+        cache_dir=settings.gemini_tts_cache_dir,
+    )
+    clip = engine.synthesize(
+        step_id=1,
+        text=sample_text,
+        output_dir=preview_dir,
+        style=selected_style,
+        voice=clean_voice,
+    )
+    return Path(clip.file_path)

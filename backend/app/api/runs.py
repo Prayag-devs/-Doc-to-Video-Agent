@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import mimetypes
 from typing import Annotated, Any
@@ -12,10 +13,10 @@ from fastapi.responses import FileResponse
 from app.api.deps import get_app_settings, get_executor, get_storage
 from app.core.allowlist import PolicyViolationError
 from app.core.config import Settings
-from app.models.plan import Plan, PlanUpdateRequest
+from app.models.plan import Plan, PlanPromptRequest, PlanUpdateRequest
 from app.models.run import HandoffResumeRequest, RunCreateRequest, RunDetail, RunOptions
 from app.services.doc_parser import UnsupportedDocumentError
-from app.services.narration import list_gemini_voices
+from app.services.narration import list_gemini_voices, synthesize_voice_preview
 from app.services.runner import RunExecutor, RunNotFoundError, RunStateError
 from app.services.storage import ArtifactNotFoundError, ArtifactStorage
 
@@ -32,9 +33,18 @@ async def create_run(
 
     if "application/json" in content_type:
         body = RunCreateRequest.model_validate(await request.json())
-        if not body.doc_text or not body.doc_text.strip():
+        has_prompt = bool(body.options.agent_prompt and body.options.agent_prompt.strip())
+        if (not body.doc_text or not body.doc_text.strip()) and not body.options.record_whole_app and not has_prompt:
             raise HTTPException(status_code=400, detail="doc_text is required when sending JSON.")
-        doc_bytes = body.doc_text.encode("utf-8")
+        doc_bytes = (
+            body.doc_text.encode("utf-8")
+            if body.doc_text and body.doc_text.strip()
+            else (
+                body.options.agent_prompt.encode("utf-8")
+                if body.options.agent_prompt and body.options.agent_prompt.strip()
+                else b"# Whole App Walkthrough\n"
+            )
+        )
         doc_filename = body.doc_filename
         target_url = body.target_url
         credentials = body.credentials
@@ -46,8 +56,17 @@ async def create_run(
             raise HTTPException(status_code=400, detail="target_url form field is required.")
         target_url = target_url_raw.strip()
 
+        credentials = _parse_json_dict(form.get("credentials"), field_name="credentials")
+        options_raw = _parse_json_dict(form.get("options"), field_name="options")
+        options = RunOptions.model_validate(options_raw)
+
         upload = form.get("doc") or form.get("file")
         doc_text_field = form.get("doc_text")
+        prompt_field = form.get("agent_prompt")
+        if isinstance(prompt_field, str) and prompt_field.strip() and not options.agent_prompt:
+            options = options.model_copy(update={"agent_prompt": prompt_field.strip()})
+        has_prompt = bool(options.agent_prompt and options.agent_prompt.strip())
+
         if upload is not None and not isinstance(upload, str):
             doc_bytes = await upload.read()
             doc_filename = upload.filename or "instructions.md"
@@ -55,12 +74,14 @@ async def create_run(
             doc_bytes = doc_text_field.encode("utf-8")
             fn_raw = form.get("doc_filename")
             doc_filename = fn_raw if isinstance(fn_raw, str) and fn_raw.strip() else "instructions.md"
+        elif options.record_whole_app:
+            doc_bytes = b"# Whole App Walkthrough\n"
+            doc_filename = "whole_app.md"
+        elif has_prompt and options.agent_prompt is not None:
+            doc_bytes = options.agent_prompt.encode("utf-8")
+            doc_filename = "prompt.md"
         else:
-            raise HTTPException(status_code=400, detail="Provide either uploaded `doc` file or `doc_text`.")
-
-        credentials = _parse_json_dict(form.get("credentials"), field_name="credentials")
-        options_raw = _parse_json_dict(form.get("options"), field_name="options")
-        options = RunOptions.model_validate(options_raw)
+            raise HTTPException(status_code=400, detail="Provide either uploaded `doc` file, `doc_text`, or `agent_prompt`.")
 
     try:
         return await executor.create_run(
@@ -91,6 +112,29 @@ async def get_tts_voices(
         "default_style": settings.gemini_tts_style,
         "voices": list_gemini_voices(settings),
     }
+
+
+@router.get("/voices/preview")
+async def preview_tts_voice(
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    voice: str = "Kore",
+    model: str | None = None,
+    style: str | None = None,
+) -> FileResponse:
+    """Return a short playable WAV preview for the selected TTS voice."""
+    try:
+        wav_path = await asyncio.to_thread(
+            synthesize_voice_preview,
+            settings,
+            voice=voice,
+            model=model,
+            style=style,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gemini voice preview failed: {exc}") from exc
+    return FileResponse(path=wav_path, media_type="audio/wav", filename=wav_path.name)
 
 
 @router.get("/{run_id}", response_model=RunDetail)
@@ -128,11 +172,39 @@ async def update_plan(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@router.post("/{run_id}/prompt", response_model=Plan)
+async def prompt_plan(
+    run_id: str,
+    body: PlanPromptRequest,
+    executor: Annotated[RunExecutor, Depends(get_executor)],
+) -> Plan:
+    """Refine a generated plan from a user prompt or auto-populate test data."""
+    try:
+        return await executor.prompt_plan(run_id, body)
+    except RunNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RunStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/{run_id}/start", response_model=RunDetail)
 async def start_run(run_id: str, executor: Annotated[RunExecutor, Depends(get_executor)]) -> RunDetail:
     """Start exploring, compiling, and recording the run in the background."""
     try:
         return await executor.start_run(run_id)
+    except RunNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RunStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/{run_id}/pause", response_model=RunDetail)
+async def pause_run(run_id: str, executor: Annotated[RunExecutor, Depends(get_executor)]) -> RunDetail:
+    """Pause an actively running execution until resumed or cancelled."""
+    try:
+        return await executor.pause_run(run_id)
     except RunNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except RunStateError as exc:
@@ -146,6 +218,17 @@ async def cancel_run(run_id: str, executor: Annotated[RunExecutor, Depends(get_e
         return await executor.cancel_run(run_id)
     except RunNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/{run_id}/retry", response_model=RunDetail)
+async def retry_run(run_id: str, executor: Annotated[RunExecutor, Depends(get_executor)]) -> RunDetail:
+    """Retry a failed or cancelled run without spawning duplicate background processes."""
+    try:
+        return await executor.retry_run(run_id)
+    except RunNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RunStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.post("/{run_id}/resume", response_model=RunDetail)

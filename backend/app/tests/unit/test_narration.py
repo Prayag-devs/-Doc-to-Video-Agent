@@ -4,10 +4,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from app.core.config import Settings
 from app.models.run import RunOptions
 from app.models.storyboard import Storyboard, StoryboardStep
-from app.services.narration import build_narration_steps, list_gemini_voices, sanitize_narration_text
+from app.services.narration import (
+    build_narration_steps,
+    list_gemini_voices,
+    sanitize_narration_text,
+    synthesize_voice_preview,
+)
 from app.services.secrets import SecretVault
 from app.services.storage import LocalArtifactStorage
 
@@ -98,3 +105,27 @@ def test_storage_classifies_audio_and_timestamps_and_ignores_internal_clips(tmp_
     assert kinds_by_name["take_0_narration.mp3"] == "audio_mp3"
     assert kinds_by_name["take_0_timestamps.json"] == "timestamps"
     assert kinds_by_name["take_0_subtitles.srt"] == "timestamps"
+
+
+def test_synthesize_voice_preview_generates_playable_wav_in_stub_mode(tmp_path: Path) -> None:
+    settings = Settings(
+        _env_file=None,
+        gemini_api_key=None,
+        use_stub_clients=True,
+        gemini_tts_cache_dir=tmp_path / "tts_cache",
+    )
+    wav_path = synthesize_voice_preview(settings, voice="Puck")
+    assert wav_path.exists()
+    data = wav_path.read_bytes()
+    assert data[:4] == b"RIFF"
+
+
+def test_synthesize_voice_preview_requires_gemini_key_when_live(tmp_path: Path) -> None:
+    settings = Settings(
+        _env_file=None,
+        gemini_api_key=None,
+        use_stub_clients=False,
+        gemini_tts_cache_dir=tmp_path / "tts_cache",
+    )
+    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
+        synthesize_voice_preview(settings, voice="Puck")

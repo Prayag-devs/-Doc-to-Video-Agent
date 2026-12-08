@@ -6,6 +6,7 @@ from app.core.allowlist import validate_action_policy
 from app.models.plan import Plan, PlanStep
 from app.models.storyboard import ExplorationTrace, Storyboard, StoryboardStep, StructuredLocator
 from app.services.secrets import SecretVault
+from app.services.telemetry import recommend_timings
 
 
 class StoryboardCompilationError(ValueError):
@@ -54,10 +55,16 @@ class StoryboardCompiler:
             )
             order_counter += 1
 
+        last_chapter_id: str | None = None
         for t_step in trace.steps:
+            # Skip non-critical steps that failed during exploration so replay never stalls on known broken targets
+            if not t_step.verified and not t_step.critical:
+                continue
             p_step = plan_by_id.get(t_step.plan_step_id)
+            chapter_id = (p_step.chapter_id if p_step else None) or t_step.chapter_id
             chapter_title = (p_step.chapter_title if p_step else None) or t_step.title
             chapter_desc = p_step.intent if p_step else t_step.title
+            input_mode = p_step.input_mode if p_step else t_step.input_mode
             raw_narration = p_step.narration_text if p_step else None
             narration_text = (
                 vault.redact(raw_narration)
@@ -65,22 +72,27 @@ class StoryboardCompiler:
                 else raw_narration
             )
 
-            sb_steps.append(
-                StoryboardStep(
-                    id=f"sb-{order_counter}",
-                    plan_step_id=t_step.plan_step_id,
-                    order=order_counter,
-                    action="chapter",
-                    description=f"Chapter: {chapter_title}",
-                    chapter_title=chapter_title,
-                    chapter_description=chapter_desc,
-                    narration_text=narration_text,
-                    wait_after_ms=400,
-                    critical=False,
-                    confirmed=True,
+            emit_chapter = chapter_id is None or chapter_id != last_chapter_id
+            if emit_chapter:
+                sb_steps.append(
+                    StoryboardStep(
+                        id=f"sb-{order_counter}",
+                        plan_step_id=t_step.plan_step_id,
+                        order=order_counter,
+                        action="chapter",
+                        description=f"Chapter: {chapter_title}",
+                        chapter_title=chapter_title,
+                        chapter_id=chapter_id,
+                        chapter_description=chapter_desc,
+                        narration_text=narration_text,
+                        wait_after_ms=400,
+                        critical=False,
+                        confirmed=True,
+                    )
                 )
-            )
-            order_counter += 1
+                order_counter += 1
+                if chapter_id is not None:
+                    last_chapter_id = chapter_id
 
             validate_action_policy(
                 t_step.action,
@@ -94,6 +106,17 @@ class StoryboardCompiler:
                 else t_step.input_value
             )
 
+            wait_after_ms = 350
+            timeout_ms = 10_000
+            if t_step.performance_tier is not None or t_step.measured_settle_ms is not None:
+                wait_after_ms, timeout_ms = recommend_timings(
+                    t_step.performance_tier or "normal",
+                    measured_settle_ms=t_step.measured_settle_ms or 0,
+                    max_api_ms=t_step.network_latency_ms or 0,
+                    base_wait_ms=350,
+                    base_timeout_ms=10_000,
+                )
+
             sb_steps.append(
                 StoryboardStep(
                     id=f"sb-{order_counter}",
@@ -101,10 +124,13 @@ class StoryboardCompiler:
                     order=order_counter,
                     action=t_step.action,
                     description=t_step.title,
+                    chapter_id=chapter_id,
                     locator=t_step.locator,
                     value=sanitized_value,
+                    input_mode=input_mode,
                     url=sanitized_value if t_step.action == "goto" else None,
-                    wait_after_ms=350,
+                    timeout_ms=timeout_ms,
+                    wait_after_ms=wait_after_ms,
                     expected_text=t_step.expected_text,
                     expected_url_contains=t_step.expected_url_contains,
                     critical=t_step.critical,
@@ -121,9 +147,10 @@ class StoryboardCompiler:
                         order=order_counter,
                         action="assert",
                         description=f"Verify {t_step.title}",
+                        chapter_id=chapter_id,
                         expected_text=t_step.expected_text,
                         expected_url_contains=t_step.expected_url_contains,
-                        timeout_ms=6_000,
+                        timeout_ms=max(6_000, timeout_ms),
                         wait_after_ms=250,
                         critical=t_step.critical,
                         confirmed=True,

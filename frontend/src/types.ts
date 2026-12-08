@@ -6,6 +6,7 @@ export type RunStatus =
   | "compiling"
   | "recording"
   | "repairing"
+  | "paused"
   | "waiting_handoff"
   | "completed"
   | "failed"
@@ -31,12 +32,18 @@ export type PlanActionHint =
   | "wait_for"
   | "assert";
 
+export type AmbiguityKind = "missing_data" | "irreversible" | "ambiguous_target" | "general";
+
 export interface AmbiguityFlag {
   step_id: string | null;
   severity: "warning" | "blocking";
+  kind?: AmbiguityKind;
   message: string;
   suggestion: string | null;
 }
+
+export type InputMode = "human_type" | "fill_at_once";
+export type WorkflowScope = "single_flow" | "whole_app";
 
 export interface PlanStep {
   id: string;
@@ -50,7 +57,11 @@ export interface PlanStep {
   critical: boolean;
   confirmed: boolean;
   chapter_title: string | null;
+  chapter_id?: string | null;
+  chapter_index?: number | null;
   narration_text?: string | null;
+  input_mode?: InputMode;
+  condition_expression?: string | null;
 }
 
 export interface Plan {
@@ -58,10 +69,14 @@ export interface Plan {
   target_url: string;
   doc_title: string;
   requires_auth: boolean;
+  workflow_scope?: WorkflowScope;
+  discovered_routes?: string[];
   steps: PlanStep[];
   ambiguities: AmbiguityFlag[];
   notes: string | null;
   model_used: string;
+  test_data_applied?: boolean;
+  missing_data_step_ids?: string[];
 }
 
 export interface RunOptions {
@@ -76,6 +91,15 @@ export interface RunOptions {
   tts_model?: string | null;
   tts_voice?: string | null;
   tts_style?: string | null;
+  record_whole_app?: boolean;
+  default_input_mode?: InputMode;
+  adaptive_replan?: boolean;
+  segment_by_chapter?: boolean | null;
+  max_steps_per_run?: number | null;
+  max_run_seconds?: number | null;
+  max_discovery_routes?: number;
+  agent_prompt?: string | null;
+  test_environment?: boolean;
 }
 
 export interface TtsVoiceInfo {
@@ -144,8 +168,23 @@ export interface ArtifactInfo {
 export interface HandoffInfo {
   reason: string;
   step_id: string | null;
+  step_title?: string | null;
+  action_hint?: string | null;
+  expected_input?: string | null;
+  secret_key?: string | null;
+  current_url?: string | null;
   screenshot_url: string | null;
   instructions: string;
+}
+
+export interface RunModelInfo {
+  planner_model: string;
+  complex_planner_model: string;
+  decision_provider: string;
+  decision_model: string;
+  fallback_model: string;
+  tts_model: string | null;
+  tts_voice: string | null;
 }
 
 export interface RunDetail {
@@ -155,9 +194,11 @@ export interface RunDetail {
   doc_filename: string;
   options: RunOptions;
   plan: Plan | null;
+  storyboard?: { steps?: Array<{ id: string }> } | null;
   steps: StepLogEntry[];
   artifacts: ArtifactInfo[];
   handoff: HandoffInfo | null;
+  model_info?: RunModelInfo | null;
   error: string | null;
   created_at: string;
   updated_at: string;
@@ -166,6 +207,10 @@ export interface RunDetail {
 export type SSEEventType =
   | "run.status"
   | "plan.ready"
+  | "plan.adapted"
+  | "app.discovered"
+  | "perf.metric"
+  | "chapter.completed"
   | "step.started"
   | "step.decision"
   | "step.action"

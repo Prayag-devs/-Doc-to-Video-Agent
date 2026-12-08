@@ -17,12 +17,29 @@ PlanActionHint = Literal[
     "assert",
 ]
 
+InputMode = Literal["human_type", "fill_at_once"]
+WorkflowScope = Literal["single_flow", "whole_app"]
+AmbiguityKind = Literal["missing_data", "irreversible", "ambiguous_target", "general"]
+
+
+class PlanBranch(BaseModel):
+    """Conditional execution branch evaluated against live UI and performance telemetry."""
+
+    condition: str
+    description: str = ""
+    next_step_id: str | None = None
+    skip_step_ids: list[str] = Field(default_factory=list)
+    override_action: PlanActionHint | None = None
+    override_target: str | None = None
+    override_input: str | None = None
+
 
 class AmbiguityFlag(BaseModel):
     """Flags an ambiguous, under-specified, or risky instruction detected during planning."""
 
     step_id: str | None = None
     severity: Literal["warning", "blocking"] = "warning"
+    kind: AmbiguityKind = "general"
     message: str
     suggestion: str | None = None
 
@@ -41,7 +58,12 @@ class PlanStep(BaseModel):
     critical: bool = True
     confirmed: bool = False
     chapter_title: str | None = None
+    chapter_id: str | None = None
+    chapter_index: int | None = None
     narration_text: str | None = None
+    input_mode: InputMode = "human_type"
+    condition_expression: str | None = None
+    branches: list[PlanBranch] = Field(default_factory=list)
 
 
 class Plan(BaseModel):
@@ -51,10 +73,21 @@ class Plan(BaseModel):
     target_url: str
     doc_title: str = "Untitled Guide"
     requires_auth: bool = False
+    workflow_scope: WorkflowScope = "single_flow"
+    discovered_routes: list[str] = Field(default_factory=list)
+    test_data_applied: bool = False
+    missing_data_step_ids: list[str] = Field(default_factory=list)
     steps: list[PlanStep] = Field(default_factory=list)
     ambiguities: list[AmbiguityFlag] = Field(default_factory=list)
     notes: str | None = None
     model_used: str = "stub"
+
+
+class PlanPromptRequest(BaseModel):
+    """Prompt payload to ask the agent to refine a plan or supply test data."""
+
+    prompt: str = ""
+    use_agent_test_data: bool = False
 
 
 class PlanUpdateRequest(BaseModel):

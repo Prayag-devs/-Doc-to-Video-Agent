@@ -29,11 +29,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         settings=cfg,
         session_factory=session_factory,
         storage=storage,
+        dynamic_env=(settings is None),
     )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.settings = cfg
+        app.state.dynamic_env = settings is None
         app.state.engine = engine
         app.state.session_factory = session_factory
         app.state.storage = storage
@@ -58,6 +60,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
     application.state.settings = cfg
+    application.state.dynamic_env = settings is None
     application.state.engine = engine
     application.state.session_factory = session_factory
     application.state.storage = storage

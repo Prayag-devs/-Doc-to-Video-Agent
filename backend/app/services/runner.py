@@ -4,31 +4,41 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sys
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
 from gemini_audio_pipeline import TTSEngine
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
+from app.agents.fallback import OpenAIVisionFallback, VisionFallback
 from app.agents.planner import OpenAIPlanner, Planner, StubPlanner
-from app.agents.supervisor import Supervisor
+from app.agents.supervisor import (
+    EventSink,
+    HandoffWaiter,
+    StatusSink,
+    Supervisor,
+    SupervisorOutcome,
+)
 from app.core.allowlist import validate_url_allowed
 from app.core.budgets import Budgets
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
 from app.db.models import ArtifactRecord, RunRecord, StepLogRecord
-from app.models.plan import Plan, PlanUpdateRequest
+from app.models.plan import Plan, PlanPromptRequest, PlanUpdateRequest
 from app.models.run import (
     ArtifactInfo,
     HandoffInfo,
     HandoffResumeRequest,
     RunDetail,
+    RunModelInfo,
     RunOptions,
     RunStatus,
     SSEEventMessage,
@@ -36,6 +46,7 @@ from app.models.run import (
     StepStatus,
 )
 from app.models.storyboard import Storyboard
+from app.services.app_discovery import AppDiscoveryMap, AppDiscoveryService
 from app.services.browser import BrowserService
 from app.services.decision_client import DecisionClient, StubDecisionClient
 from app.services.doc_parser import parse_document
@@ -58,16 +69,25 @@ class RunStateError(ValueError):
 
 @dataclass
 class _RunRuntime:
-    """In-memory per-run secrets, cancellation/handoff signals, and SSE fanout queues."""
+    """In-memory per-run secrets, cancellation/pause/handoff signals, and SSE fanout queues."""
 
     vault: SecretVault
+    plan: Plan | None = None
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    unpaused_event: asyncio.Event = field(default_factory=asyncio.Event)
     handoff_event: asyncio.Event = field(default_factory=asyncio.Event)
     resume_payload: HandoffResumeRequest | None = None
+    pre_pause_status: RunStatus | None = None
+    pause_active_cb: Callable[[], None] | None = None
+    resume_active_cb: Callable[[], None] | None = None
+    cancel_active_cb: Callable[[], None] | None = None
     history: list[SSEEventMessage] = field(default_factory=list)
     subscribers: set[asyncio.Queue[SSEEventMessage | None]] = field(default_factory=set)
     task: asyncio.Task[None] | None = None
     terminal: bool = False
+
+    def __post_init__(self) -> None:
+        self.unpaused_event.set()
 
 
 class RunExecutor(ABC):
@@ -102,12 +122,24 @@ class RunExecutor(ABC):
         """Update/confirm plan steps before execution."""
 
     @abstractmethod
+    async def prompt_plan(self, run_id: str, req: PlanPromptRequest) -> Plan:
+        """Refine an existing plan from a user prompt and/or apply agent test data."""
+
+    @abstractmethod
     async def start_run(self, run_id: str) -> RunDetail:
         """Launch asynchronous Explore -> Compile -> Replay execution."""
 
     @abstractmethod
+    async def pause_run(self, run_id: str) -> RunDetail:
+        """Pause an active run cleanly at the next control checkpoint."""
+
+    @abstractmethod
     async def cancel_run(self, run_id: str) -> RunDetail:
         """Cancel a running or paused run."""
+
+    @abstractmethod
+    async def retry_run(self, run_id: str) -> RunDetail:
+        """Retry a failed or cancelled run without spawning duplicate processes."""
 
     @abstractmethod
     async def resume_run(self, run_id: str, req: HandoffResumeRequest) -> RunDetail:
@@ -134,6 +166,7 @@ class AsyncioRunExecutor(RunExecutor):
         decision_client_factory: Callable[[RunOptions], DecisionClient] | None = None,
         planner_factory: Callable[[RunOptions], Planner] | None = None,
         tts_engine_factory: Callable[[RunOptions], TTSEngine] | None = None,
+        dynamic_env: bool = False,
     ) -> None:
         self._settings = settings
         self._session_factory = session_factory
@@ -141,7 +174,12 @@ class AsyncioRunExecutor(RunExecutor):
         self._decision_client_factory = decision_client_factory
         self._planner_factory = planner_factory
         self._tts_engine_factory = tts_engine_factory
+        self._dynamic_env = dynamic_env
         self._runtimes: dict[str, _RunRuntime] = {}
+
+    def _refresh_settings(self) -> None:
+        if self._dynamic_env:
+            self._settings = get_settings()
 
     def _get_or_create_runtime(self, run_id: str) -> _RunRuntime:
         rt = self._runtimes.get(run_id)
@@ -159,13 +197,37 @@ class AsyncioRunExecutor(RunExecutor):
         credentials: dict[str, str],
         options: RunOptions,
     ) -> RunDetail:
+        self._refresh_settings()
         validate_url_allowed(target_url, self._settings.allowed_domains)
-        parsed_doc = parse_document(doc_bytes, doc_filename)
+        parsed_doc = parse_document(
+            doc_bytes,
+            doc_filename,
+            complex_page_threshold=self._settings.complex_page_threshold,
+            complex_word_threshold=self._settings.complex_word_threshold,
+            complex_line_threshold=self._settings.complex_line_threshold,
+        )
 
         run_id = f"run-{uuid.uuid4().hex[:12]}"
         vault = SecretVault(credentials)
         rt = _RunRuntime(vault=vault)
         self._runtimes[run_id] = rt
+
+        app_map: AppDiscoveryMap | None = None
+        if options.record_whole_app:
+            app_map = await self._discover_app_safe(
+                target_url=target_url,
+                vault=vault,
+                options=options,
+            )
+            if app_map is not None:
+                await self._publish_event(
+                    run_id,
+                    SSEEventMessage(
+                        event="app.discovered",
+                        run_id=run_id,
+                        data=app_map.model_dump(mode="json"),
+                    ),
+                )
 
         planner = self._build_planner(options)
         plan = await planner.build_plan(
@@ -173,7 +235,13 @@ class AsyncioRunExecutor(RunExecutor):
             target_url=target_url,
             secret_keys=vault.keys(),
             requires_auth=bool(credentials),
+            app_map=app_map,
+            workflow_scope="whole_app" if options.record_whole_app else "single_flow",
+            default_input_mode=options.default_input_mode,
+            agent_prompt=options.agent_prompt,
+            test_environment=options.test_environment,
         )
+        rt.plan = plan
 
         # Redact any accidental credential substrings from stored doc_text
         safe_doc_text = vault.redact(parsed_doc.raw_text)
@@ -286,9 +354,42 @@ class AsyncioRunExecutor(RunExecutor):
                 record.options_json = current_opts.model_copy(update=opt_updates).model_dump(mode="json")
             record.updated_at = datetime.now(UTC)
             await session.commit()
+            if run_id in self._runtimes:
+                self._runtimes[run_id].plan = updated
+            return updated
+
+    async def prompt_plan(self, run_id: str, req: PlanPromptRequest) -> Plan:
+        self._refresh_settings()
+        async with self._session_factory() as session:
+            record = await session.get(RunRecord, run_id)
+            if record is None:
+                raise RunNotFoundError(f"Run {run_id!r} not found.")
+            if record.status not in {RunStatus.PENDING.value, RunStatus.PLANNED.value}:
+                raise RunStateError(f"Cannot refine plan while run is in status {record.status!r}.")
+            if record.plan_json is None:
+                raise RunStateError("Run has no existing plan.")
+            current = Plan.model_validate(record.plan_json)
+            options = RunOptions.model_validate(record.options_json or {})
+            rt = self._get_or_create_runtime(run_id)
+            planner = self._build_planner(options)
+            updated = await planner.refine_plan_with_prompt(
+                plan=current,
+                prompt=req.prompt,
+                secret_keys=rt.vault.keys(),
+                use_agent_test_data=req.use_agent_test_data,
+                test_environment=options.test_environment,
+            )
+            record.plan_json = updated.model_dump(mode="json")
+            if req.prompt.strip():
+                next_opts = options.model_copy(update={"agent_prompt": req.prompt.strip()})
+                record.options_json = next_opts.model_dump(mode="json")
+            record.updated_at = datetime.now(UTC)
+            await session.commit()
+            rt.plan = updated
             return updated
 
     async def start_run(self, run_id: str) -> RunDetail:
+        self._refresh_settings()
         detail = await self.get_run(run_id)
         if detail.plan is None:
             raise RunStateError(f"Run {run_id!r} has no plan.")
@@ -299,29 +400,155 @@ class AsyncioRunExecutor(RunExecutor):
         if rt.task is not None and not rt.task.done():
             raise RunStateError(f"Run {run_id!r} is already running.")
 
+        # Load the approved walkthrough script/plan directly into memory for Playwright execution
+        in_memory_plan = rt.plan or detail.plan
+        rt.plan = in_memory_plan
+
+        async with self._session_factory() as session:
+            record = await session.get(RunRecord, run_id)
+            if record is not None and record.status in {RunStatus.PLANNED.value, RunStatus.PENDING.value}:
+                record.status = RunStatus.EXPLORING.value
+                record.updated_at = datetime.now(UTC)
+                await session.commit()
+
         rt.task = asyncio.create_task(
-            self._execute_background(run_id, detail.plan, detail.options),
+            self._execute_background(run_id, in_memory_plan, detail.options),
             name=f"doc2video-{run_id}",
         )
         return await self.get_run(run_id)
 
-    async def cancel_run(self, run_id: str) -> RunDetail:
+    async def retry_run(self, run_id: str) -> RunDetail:
+        """Retry a failed or cancelled run safely without creating duplicate tasks."""
+        self._refresh_settings()
         detail = await self.get_run(run_id)
+        if detail.plan is None:
+            raise RunStateError(f"Run {run_id!r} has no plan to retry.")
+        if detail.status not in {RunStatus.FAILED, RunStatus.CANCELLED}:
+            raise RunStateError(
+                f"Run {run_id!r} can only be retried from failed or cancelled status (current={detail.status.value!r})."
+            )
+
+        rt = self._get_or_create_runtime(run_id)
+        if rt.task is not None and not rt.task.done():
+            raise RunStateError(f"Run {run_id!r} already has an active background task.")
+
+        rt.cancel_event.clear()
+        rt.unpaused_event.set()
+        rt.handoff_event.clear()
+        rt.resume_payload = None
+        rt.pre_pause_status = None
+        rt.pause_active_cb = None
+        rt.resume_active_cb = None
+        rt.cancel_active_cb = None
+        rt.history.clear()
+        rt.terminal = False
+        rt.plan = detail.plan
+
+        run_dir = self._storage.run_dir(run_id)
+        for stale_name in ("storyboard.json", "checkpoint_trace.json"):
+            with contextlib.suppress(OSError):
+                (run_dir / stale_name).unlink(missing_ok=True)
+        for stale_take in run_dir.glob("take_*"):
+            if stale_take.is_file():
+                with contextlib.suppress(OSError):
+                    stale_take.unlink(missing_ok=True)
+
+        async with self._session_factory() as session:
+            record = await session.get(RunRecord, run_id)
+            if record is None:
+                raise RunNotFoundError(f"Run {run_id!r} not found.")
+            await session.execute(delete(StepLogRecord).where(StepLogRecord.run_id == run_id))
+            await session.execute(delete(ArtifactRecord).where(ArtifactRecord.run_id == run_id))
+            record.status = RunStatus.PLANNED.value
+            record.error = None
+            record.handoff_json = None
+            record.storyboard_json = None
+            record.updated_at = datetime.now(UTC)
+            await session.commit()
+
+        await self._publish_event(
+            run_id,
+            SSEEventMessage(
+                event="run.status",
+                run_id=run_id,
+                data={"status": RunStatus.PLANNED.value, "retried": True},
+            ),
+        )
+        return await self.start_run(run_id)
+
+    async def pause_run(self, run_id: str) -> RunDetail:
+        detail = await self.get_run(run_id)
+        if detail.status == RunStatus.PAUSED:
+            return detail
+        if detail.status not in {
+            RunStatus.PENDING,
+            RunStatus.PLANNING,
+            RunStatus.EXPLORING,
+            RunStatus.COMPILING,
+            RunStatus.RECORDING,
+            RunStatus.REPAIRING,
+        }:
+            raise RunStateError(
+                f"Run {run_id!r} cannot be paused from status {detail.status.value!r}."
+            )
+        rt = self._get_or_create_runtime(run_id)
+        rt.pre_pause_status = detail.status
+        rt.unpaused_event.clear()
+        if rt.pause_active_cb is not None:
+            with contextlib.suppress(Exception):
+                rt.pause_active_cb()
+
+        async with self._session_factory() as session:
+            record = await session.get(RunRecord, run_id)
+            if record is not None and record.status not in {
+                RunStatus.COMPLETED.value,
+                RunStatus.FAILED.value,
+                RunStatus.CANCELLED.value,
+            }:
+                record.status = RunStatus.PAUSED.value
+                record.updated_at = datetime.now(UTC)
+                await session.commit()
+
+        await self._publish_event(
+            run_id,
+            SSEEventMessage(
+                event="run.status",
+                run_id=run_id,
+                data={"status": RunStatus.PAUSED.value},
+            ),
+        )
+        return await self.get_run(run_id)
+
+    async def cancel_run(self, run_id: str) -> RunDetail:
+        await self.get_run(run_id)
         rt = self._get_or_create_runtime(run_id)
         rt.cancel_event.set()
+        rt.unpaused_event.set()
         rt.handoff_event.set()
+        if rt.cancel_active_cb is not None:
+            with contextlib.suppress(Exception):
+                rt.cancel_active_cb()
 
-        if rt.task is None or rt.task.done():
-            async with self._session_factory() as session:
-                record = await session.get(RunRecord, run_id)
-                if record is not None and record.status not in {
-                    RunStatus.COMPLETED.value,
-                    RunStatus.FAILED.value,
-                    RunStatus.CANCELLED.value,
-                }:
-                    record.status = RunStatus.CANCELLED.value
-                    record.updated_at = datetime.now(UTC)
-                    await session.commit()
+        if rt.task is not None and not rt.task.done():
+            with contextlib.suppress(TimeoutError, Exception):
+                await asyncio.wait_for(asyncio.shield(rt.task), timeout=1.5)
+
+        status_changed = False
+        async with self._session_factory() as session:
+            record = await session.get(RunRecord, run_id)
+            if record is not None and record.status not in {
+                RunStatus.COMPLETED.value,
+                RunStatus.FAILED.value,
+                RunStatus.CANCELLED.value,
+            }:
+                record.status = RunStatus.CANCELLED.value
+                record.error = "Run cancelled by user."
+                record.handoff_json = None
+                record.updated_at = datetime.now(UTC)
+                await session.commit()
+                status_changed = True
+
+        if status_changed:
             await self._publish_event(
                 run_id,
                 SSEEventMessage(
@@ -330,17 +557,53 @@ class AsyncioRunExecutor(RunExecutor):
                     data={"status": RunStatus.CANCELLED.value},
                 ),
             )
+            await self._publish_event(
+                run_id,
+                SSEEventMessage(
+                    event="run.failed",
+                    run_id=run_id,
+                    data={"reason": "Run cancelled by user.", "cancelled": True},
+                ),
+            )
             self._mark_terminal(rt)
-        return await self.get_run(run_id) if detail else detail
+        return await self.get_run(run_id)
 
     async def resume_run(self, run_id: str, req: HandoffResumeRequest) -> RunDetail:
         detail = await self.get_run(run_id)
-        if detail.status != RunStatus.WAITING_HANDOFF:
-            raise RunStateError(f"Run {run_id!r} is not waiting for handoff (status={detail.status.value}).")
         rt = self._get_or_create_runtime(run_id)
+        if detail.status == RunStatus.PAUSED:
+            resumed_status = rt.pre_pause_status or RunStatus.EXPLORING
+            rt.pre_pause_status = None
+            if req.updated_credentials:
+                rt.vault.register_many(req.updated_credentials)
+            async with self._session_factory() as session:
+                record = await session.get(RunRecord, run_id)
+                if record is not None and record.status == RunStatus.PAUSED.value:
+                    record.status = resumed_status.value
+                    record.updated_at = datetime.now(UTC)
+                    await session.commit()
+            await self._publish_event(
+                run_id,
+                SSEEventMessage(
+                    event="run.status",
+                    run_id=run_id,
+                    data={"status": resumed_status.value},
+                ),
+            )
+            rt.unpaused_event.set()
+            if rt.resume_active_cb is not None:
+                with contextlib.suppress(Exception):
+                    rt.resume_active_cb()
+            return await self.get_run(run_id)
+
+        if detail.status != RunStatus.WAITING_HANDOFF:
+            raise RunStateError(
+                f"Run {run_id!r} cannot resume from status {detail.status.value!r}."
+            )
         rt.resume_payload = req
         if req.updated_credentials:
             rt.vault.register_many(req.updated_credentials)
+        rt.unpaused_event.set()
         rt.handoff_event.set()
         return await self.get_run(run_id)
 
@@ -375,10 +638,21 @@ class AsyncioRunExecutor(RunExecutor):
 
     async def _execute_background(self, run_id: str, plan: Plan, options: RunOptions) -> None:
         rt = self._get_or_create_runtime(run_id)
-        decision_client = self._build_decision_client(options)
         artifact_dir = self._storage.run_dir(run_id)
+        main_loop = asyncio.get_running_loop()
 
-        async def _on_status(status: RunStatus, handoff: HandoffInfo | None) -> None:
+        async def _on_status_main(status: RunStatus, handoff: HandoffInfo | None) -> None:
+            if rt.cancel_event.is_set() and status != RunStatus.CANCELLED:
+                return
+            if not rt.unpaused_event.is_set() and status not in {
+                RunStatus.PAUSED,
+                RunStatus.WAITING_HANDOFF,
+                RunStatus.CANCELLED,
+                RunStatus.FAILED,
+                RunStatus.COMPLETED,
+            }:
+                rt.pre_pause_status = status
+                return
             async with self._session_factory() as session:
                 record = await session.get(RunRecord, run_id)
                 if record is not None:
@@ -391,12 +665,12 @@ class AsyncioRunExecutor(RunExecutor):
                     record.updated_at = datetime.now(UTC)
                     await session.commit()
 
-        async def _on_event(msg: SSEEventMessage) -> None:
+        async def _on_event_main(msg: SSEEventMessage) -> None:
             clean_msg = self._rewrite_event_paths(run_id, msg, artifact_dir, rt.vault)
             await self._persist_step_event(run_id, clean_msg, artifact_dir)
             await self._publish_event(run_id, clean_msg)
 
-        async def _wait_for_handoff(_info: HandoffInfo) -> HandoffResumeRequest | None:
+        async def _wait_for_handoff_main(_info: HandoffInfo) -> HandoffResumeRequest | None:
             rt.handoff_event.clear()
             rt.resume_payload = None
             await rt.handoff_event.wait()
@@ -404,70 +678,278 @@ class AsyncioRunExecutor(RunExecutor):
                 return None
             return rt.resume_payload or HandoffResumeRequest()
 
-        try:
+        selector_cls = getattr(asyncio, "SelectorEventLoop", None)
+        needs_proactor_thread = (
+            sys.platform == "win32"
+            and selector_cls is not None
+            and isinstance(main_loop, selector_cls)
+        )
+
+        async def _run_supervisor(
+            *,
+            on_status: StatusSink,
+            on_event: EventSink,
+            wait_for_handoff: HandoffWaiter,
+            cancel_event: asyncio.Event,
+            pause_event: asyncio.Event | None = None,
+        ) -> SupervisorOutcome:
+            decision_client = self._build_decision_client(options)
+            planner = self._build_planner(options)
             narration_engine = self._build_tts_engine(options) if options.narrate else None
-            async with BrowserService(
-                viewport_width=self._settings.viewport_width,
-                viewport_height=self._settings.viewport_height,
-                headless=options.headless and self._settings.headless,
-            ) as browser_svc:
-                supervisor = Supervisor(
-                    browser=browser_svc,
-                    decision_client=decision_client,
-                    vault=rt.vault,
-                    thresholds=self._settings.thresholds,
-                    allowed_domains=self._settings.allowed_domains,
-                    budgets=Budgets(
-                        max_attempts_per_step=self._settings.max_attempts_per_step,
-                        max_steps_per_run=self._settings.max_steps_per_run,
-                        max_run_seconds=self._settings.max_run_seconds,
-                        max_cost_usd=self._settings.max_cost_usd,
-                        max_retakes=self._settings.max_retakes,
-                    ),
-                    fps=options.fps or self._settings.screencast_fps,
-                    convert_mp4=options.convert_mp4 or options.narrate,
-                    narrate=options.narrate,
-                    narration_engine=narration_engine,
-                    narration_overrides=options.narration_script,
-                    tts_voice=options.tts_voice or self._settings.gemini_tts_voice,
-                    tts_style=options.tts_style or self._settings.gemini_tts_style,
-                    on_event=_on_event,
-                    on_status=_on_status,
-                    wait_for_handoff=_wait_for_handoff,
-                    cancel_event=rt.cancel_event,
+            fallback_client, vision_fallback = self._build_vision_fallback(options)
+            plan_min_steps = max(len(plan.steps) * 2 + 20, self._settings.max_steps_per_run)
+            max_steps = options.max_steps_per_run or (
+                max(plan_min_steps, 250)
+                if options.record_whole_app
+                else plan_min_steps
+            )
+            max_seconds = options.max_run_seconds or (
+                max(self._settings.max_run_seconds, 1800)
+                if options.record_whole_app
+                else max(self._settings.max_run_seconds, 1200)
+            )
+            max_cost = (
+                options.max_cost_usd
+                if options.max_cost_usd is not None
+                else (
+                    max(self._settings.max_cost_usd, 10.0)
+                    if options.record_whole_app
+                    else self._settings.max_cost_usd
                 )
-                outcome = await supervisor.execute(
-                    run_id=run_id,
-                    plan=plan,
-                    artifact_dir=artifact_dir,
+            )
+            try:
+                async with BrowserService(
+                    viewport_width=self._settings.viewport_width,
+                    viewport_height=self._settings.viewport_height,
+                    headless=options.headless and self._settings.headless,
+                ) as browser_svc:
+                    supervisor = Supervisor(
+                        browser=browser_svc,
+                        decision_client=decision_client,
+                        vault=rt.vault,
+                        thresholds=self._settings.thresholds,
+                        allowed_domains=self._settings.allowed_domains,
+                        budgets=Budgets(
+                            max_attempts_per_step=self._settings.max_attempts_per_step,
+                            max_steps_per_run=max_steps,
+                            max_run_seconds=max_seconds,
+                            max_cost_usd=max_cost,
+                            max_retakes=self._settings.max_retakes,
+                            max_replans=max(self._settings.max_replans, 10),
+                        ),
+                        fallback=vision_fallback,
+                        fps=options.fps or self._settings.screencast_fps,
+                        convert_mp4=options.convert_mp4 or options.narrate,
+                        narrate=options.narrate,
+                        narration_engine=narration_engine,
+                        narration_overrides=options.narration_script,
+                        tts_voice=options.tts_voice or self._settings.gemini_tts_voice,
+                        tts_style=options.tts_style or self._settings.gemini_tts_style,
+                        capture_screenshots=False,
+                        normal_speed=True,
+                        use_vision_fallback=False,
+                        on_event=on_event,
+                        on_status=on_status,
+                        wait_for_handoff=wait_for_handoff,
+                        cancel_event=cancel_event,
+                        pause_event=pause_event,
+                        planner=planner,
+                        adaptive_replan=options.adaptive_replan,
+                        slow_threshold_ms=self._settings.slow_network_ms_threshold,
+                        segment_by_chapter=options.segment_by_chapter,
+                    )
+                    return await supervisor.execute(
+                        run_id=run_id,
+                        plan=plan,
+                        artifact_dir=artifact_dir,
+                    )
+            finally:
+                with contextlib.suppress(Exception):
+                    await decision_client.aclose()
+                if fallback_client is not None:
+                    with contextlib.suppress(Exception):
+                        await fallback_client.aclose()
+
+        def _run_in_proactor_thread() -> SupervisorOutcome:
+            loop_factory = cast(
+                Callable[[], asyncio.AbstractEventLoop],
+                getattr(asyncio, "ProactorEventLoop", asyncio.new_event_loop),
+            )
+            worker_loop = loop_factory()
+            asyncio.set_event_loop(worker_loop)
+
+            async def _worker_entry() -> SupervisorOutcome:
+                worker_cancel = asyncio.Event()
+                worker_unpaused = asyncio.Event()
+                if rt.cancel_event.is_set():
+                    worker_cancel.set()
+                if rt.unpaused_event.is_set():
+                    worker_unpaused.set()
+
+                async def _bridged_status(status: RunStatus, handoff: HandoffInfo | None) -> None:
+                    await asyncio.wrap_future(
+                        asyncio.run_coroutine_threadsafe(_on_status_main(status, handoff), main_loop)
+                    )
+
+                async def _bridged_event(msg: SSEEventMessage) -> None:
+                    await asyncio.wrap_future(
+                        asyncio.run_coroutine_threadsafe(_on_event_main(msg), main_loop)
+                    )
+
+                async def _bridged_handoff(info: HandoffInfo) -> HandoffResumeRequest | None:
+                    return await asyncio.wrap_future(
+                        asyncio.run_coroutine_threadsafe(_wait_for_handoff_main(info), main_loop)
+                    )
+
+                worker_task = asyncio.create_task(
+                    _run_supervisor(
+                        on_status=_bridged_status,
+                        on_event=_bridged_event,
+                        wait_for_handoff=_bridged_handoff,
+                        cancel_event=worker_cancel,
+                        pause_event=worker_unpaused,
+                    )
                 )
 
+                def _cancel_worker() -> None:
+                    with contextlib.suppress(RuntimeError):
+                        worker_loop.call_soon_threadsafe(worker_cancel.set)
+                        worker_loop.call_soon_threadsafe(worker_unpaused.set)
+                        worker_loop.call_soon_threadsafe(worker_task.cancel)
+
+                def _pause_worker() -> None:
+                    with contextlib.suppress(RuntimeError):
+                        worker_loop.call_soon_threadsafe(worker_unpaused.clear)
+
+                def _resume_worker() -> None:
+                    with contextlib.suppress(RuntimeError):
+                        worker_loop.call_soon_threadsafe(worker_unpaused.set)
+
+                async def _watch_cancel_on_main() -> None:
+                    await rt.cancel_event.wait()
+                    _cancel_worker()
+
+                cancel_watcher = asyncio.run_coroutine_threadsafe(_watch_cancel_on_main(), main_loop)
+
+                rt.cancel_active_cb = _cancel_worker
+                rt.pause_active_cb = _pause_worker
+                rt.resume_active_cb = _resume_worker
+                try:
+                    return await worker_task
+                finally:
+                    rt.cancel_active_cb = None
+                    rt.pause_active_cb = None
+                    rt.resume_active_cb = None
+                    cancel_watcher.cancel()
+
+            try:
+                return worker_loop.run_until_complete(_worker_entry())
+            finally:
+                worker_loop.close()
+
+        try:
+            if needs_proactor_thread:
+                # uvicorn --reload on Windows uses SelectorEventLoop, which lacks subprocess support for Playwright
+                outcome = await asyncio.to_thread(_run_in_proactor_thread)
+            else:
+                supervisor_task = asyncio.create_task(
+                    _run_supervisor(
+                        on_status=_on_status_main,
+                        on_event=_on_event_main,
+                        wait_for_handoff=_wait_for_handoff_main,
+                        cancel_event=rt.cancel_event,
+                        pause_event=rt.unpaused_event,
+                    )
+                )
+                rt.cancel_active_cb = lambda: (supervisor_task.cancel(), None)[1]
+                rt.pause_active_cb = rt.unpaused_event.clear
+                rt.resume_active_cb = rt.unpaused_event.set
+                try:
+                    outcome = await supervisor_task
+                finally:
+                    rt.cancel_active_cb = None
+                    rt.pause_active_cb = None
+                    rt.resume_active_cb = None
+
+            async with self._session_factory() as session:
+                record = await session.get(RunRecord, run_id)
+                if record is not None:
+                    final_status = (
+                        RunStatus.CANCELLED if rt.cancel_event.is_set() else outcome.status
+                    )
+                    record.status = final_status.value
+                    record.plan_json = outcome.plan.model_dump(mode="json")
+                    record.storyboard_json = (
+                        outcome.storyboard.model_dump(mode="json") if outcome.storyboard else None
+                    )
+                    record.error = (
+                        outcome.error or "Run cancelled by user."
+                        if final_status == RunStatus.CANCELLED
+                        else outcome.error
+                    )
+                    record.handoff_json = None
+                    record.updated_at = datetime.now(UTC)
+
+                    # Index artifacts on disk
+                    for art in self._storage.list_artifacts(run_id):
+                        session.add(
+                            ArtifactRecord(
+                                run_id=run_id,
+                                name=art.name,
+                                kind=art.kind,
+                                rel_path=art.path,
+                                size_bytes=art.size_bytes,
+                            )
+                        )
+                    await session.commit()
+        except asyncio.CancelledError:
+            if not rt.cancel_event.is_set():
+                raise
+            async with self._session_factory() as session:
+                record = await session.get(RunRecord, run_id)
+                if record is not None and record.status not in {
+                    RunStatus.COMPLETED.value,
+                    RunStatus.FAILED.value,
+                    RunStatus.CANCELLED.value,
+                }:
+                    record.status = RunStatus.CANCELLED.value
+                    record.error = "Run cancelled by user."
+                    record.handoff_json = None
+                    record.updated_at = datetime.now(UTC)
+                    await session.commit()
+            await self._publish_event(
+                run_id,
+                SSEEventMessage(
+                    event="run.status",
+                    run_id=run_id,
+                    data={"status": RunStatus.CANCELLED.value},
+                ),
+            )
+            await self._publish_event(
+                run_id,
+                SSEEventMessage(
+                    event="run.failed",
+                    run_id=run_id,
+                    data={"reason": "Run cancelled by user.", "cancelled": True},
+                ),
+            )
+        except Exception as exc:
+            if rt.cancel_event.is_set():
                 async with self._session_factory() as session:
                     record = await session.get(RunRecord, run_id)
-                    if record is not None:
-                        record.status = outcome.status.value
-                        record.plan_json = outcome.plan.model_dump(mode="json")
-                        record.storyboard_json = (
-                            outcome.storyboard.model_dump(mode="json") if outcome.storyboard else None
-                        )
-                        record.error = outcome.error
+                    if record is not None and record.status not in {
+                        RunStatus.COMPLETED.value,
+                        RunStatus.FAILED.value,
+                        RunStatus.CANCELLED.value,
+                    }:
+                        record.status = RunStatus.CANCELLED.value
+                        record.error = "Run cancelled by user."
                         record.handoff_json = None
                         record.updated_at = datetime.now(UTC)
-
-                        # Index artifacts on disk
-                        for art in self._storage.list_artifacts(run_id):
-                            session.add(
-                                ArtifactRecord(
-                                    run_id=run_id,
-                                    name=art.name,
-                                    kind=art.kind,
-                                    rel_path=art.path,
-                                    size_bytes=art.size_bytes,
-                                )
-                            )
                         await session.commit()
-        except Exception as exc:
-            redacted = rt.vault.redact(str(exc))
+                return
+            raw_msg = str(exc).strip() or f"{type(exc).__name__}: background execution failed"
+            redacted = rt.vault.redact(raw_msg)
             logger.exception("Background run %s failed unexpectedly: %s", run_id, redacted)
             async with self._session_factory() as session:
                 record = await session.get(RunRecord, run_id)
@@ -481,8 +963,6 @@ class AsyncioRunExecutor(RunExecutor):
                 SSEEventMessage(event="run.failed", run_id=run_id, data={"error": redacted}),
             )
         finally:
-            with contextlib.suppress(Exception):
-                await decision_client.aclose()
             self._mark_terminal(rt)
 
     async def _persist_step_event(
@@ -557,8 +1037,67 @@ class AsyncioRunExecutor(RunExecutor):
         return OpenAIPlanner(
             resp_client,
             default_model=self._settings.planner_model,
+            basic_fallback_model=self._settings.basic_planner_fallback_model,
             complex_model=self._settings.complex_planner_model,
         )
+
+    async def _discover_app_safe(
+        self,
+        *,
+        target_url: str,
+        vault: SecretVault,
+        options: RunOptions,
+    ) -> AppDiscoveryMap | None:
+        """Discover same-domain routes & baseline performance for whole-app mode without failing run creation."""
+
+        async def _discover_coro() -> AppDiscoveryMap:
+            async with BrowserService(
+                viewport_width=self._settings.viewport_width,
+                viewport_height=self._settings.viewport_height,
+                headless=options.headless and self._settings.headless,
+            ) as browser_svc:
+                storage_state: dict[str, object] | None = None
+                if vault.has("username") or vault.has("password"):
+                    with contextlib.suppress(Exception):
+                        raw = await browser_svc.login_off_camera(login_url=target_url, vault=vault)
+                        storage_state = dict(raw)
+                discovery = AppDiscoveryService(
+                    browser=browser_svc,
+                    allowed_domains=self._settings.allowed_domains,
+                    slow_threshold_ms=self._settings.slow_network_ms_threshold,
+                )
+                return await discovery.discover(
+                    target_url=target_url,
+                    storage_state=storage_state,
+                    max_routes=options.max_discovery_routes,
+                )
+
+        try:
+            main_loop = asyncio.get_running_loop()
+            selector_cls = getattr(asyncio, "SelectorEventLoop", None)
+            if (
+                sys.platform == "win32"
+                and selector_cls is not None
+                and isinstance(main_loop, selector_cls)
+            ):
+                loop_factory = cast(
+                    Callable[[], asyncio.AbstractEventLoop],
+                    getattr(asyncio, "ProactorEventLoop", asyncio.new_event_loop),
+                )
+
+                def _thread_run() -> AppDiscoveryMap:
+                    worker_loop = loop_factory()
+                    asyncio.set_event_loop(worker_loop)
+                    try:
+                        return worker_loop.run_until_complete(_discover_coro())
+                    finally:
+                        worker_loop.close()
+
+                return await asyncio.to_thread(_thread_run)
+            return await _discover_coro()
+        except Exception as exc:
+            logger.warning("Whole-app discovery skipped (%s); continuing with doc-based plan.", exc)
+            return None
 
     def _build_decision_client(self, options: RunOptions) -> DecisionClient:
         if self._decision_client_factory is not None:
@@ -586,6 +1125,17 @@ class AsyncioRunExecutor(RunExecutor):
             return self._tts_engine_factory(options)
         return create_tts_engine(self._settings, options)
 
+    def _build_vision_fallback(
+        self, options: RunOptions
+    ) -> tuple[OpenAIResponsesClient | None, VisionFallback | None]:
+        if options.use_stub or self._settings.use_stub_clients:
+            return None, None
+        openai_key = self._settings.resolved_openai_key()
+        if not openai_key:
+            return None, None
+        client = OpenAIResponsesClient(api_key=openai_key)
+        return client, OpenAIVisionFallback(client, model=self._settings.fallback_model)
+
     def _normalize_handoff_urls(
         self, run_id: str, handoff: HandoffInfo, artifact_dir: Path
     ) -> HandoffInfo:
@@ -608,6 +1158,13 @@ class AsyncioRunExecutor(RunExecutor):
             if not rel.startswith("/runs/"):
                 data["screenshot_url"] = f"/runs/{run_id}/artifacts/{rel}"
                 data["screenshot"] = data["screenshot_url"]
+        if isinstance(data.get("handoff"), dict) and isinstance(data["handoff"].get("screenshot_url"), str):
+            h_rel = _to_rel_path(data["handoff"]["screenshot_url"], artifact_dir)
+            if not h_rel.startswith("/runs/"):
+                data["handoff"] = {
+                    **data["handoff"],
+                    "screenshot_url": f"/runs/{run_id}/artifacts/{h_rel}",
+                }
         return msg.model_copy(update={"data": data})
 
     def _record_to_detail(self, record: RunRecord) -> RunDetail:
@@ -650,6 +1207,26 @@ class AsyncioRunExecutor(RunExecutor):
         if not artifacts:
             artifacts = self._storage.list_artifacts(record.id)
 
+        provider = options.decision_provider or (
+            "stub"
+            if (options.use_stub or self._settings.use_stub_clients)
+            else ("jev" if self._settings.resolved_typesafe_key() else "stub")
+        )
+        decision_model = (
+            "stub-rule-1"
+            if provider == "stub"
+            else (self._settings.decisions_model if provider == "openai" else self._settings.jev_model)
+        )
+        model_info = RunModelInfo(
+            planner_model=plan.model_used if plan is not None else self._settings.planner_model,
+            complex_planner_model=self._settings.complex_planner_model,
+            decision_provider=provider,
+            decision_model=decision_model,
+            fallback_model=self._settings.fallback_model,
+            tts_model=(options.tts_model or self._settings.gemini_tts_model) if options.narrate else None,
+            tts_voice=(options.tts_voice or self._settings.gemini_tts_voice) if options.narrate else None,
+        )
+
         return RunDetail(
             id=record.id,
             status=RunStatus(record.status),
@@ -661,6 +1238,7 @@ class AsyncioRunExecutor(RunExecutor):
             steps=steps,
             artifacts=artifacts,
             handoff=handoff,
+            model_info=model_info,
             error=record.error,
             created_at=record.created_at,
             updated_at=record.updated_at,
