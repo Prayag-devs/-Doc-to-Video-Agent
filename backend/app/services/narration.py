@@ -9,7 +9,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from gemini_audio_pipeline import GeminiTTSEngine, StubTTSEngine, TTSEngine, VoiceInfo
+from gemini_audio_pipeline import (
+    GeminiTTSEngine,
+    OpenAITTSEngine,
+    StubTTSEngine,
+    TTSEngine,
+    VoiceInfo,
+    is_openai_tts_model,
+)
 
 from app.core.config import Settings
 from app.models.run import RunOptions
@@ -29,6 +36,22 @@ DEFAULT_PREBUILT_VOICES: list[dict[str, Any]] = [
     {"name": "Leda", "gender": "Female", "language_codes": ["en-US"]},
     {"name": "Orus", "gender": "Male", "language_codes": ["en-US"]},
     {"name": "Zephyr", "gender": "Female", "language_codes": ["en-US"]},
+]
+
+OPENAI_PREBUILT_VOICES: list[dict[str, Any]] = [
+    {"name": "marin", "gender": "Female · Presentation", "language_codes": ["en-US"]},
+    {"name": "cedar", "gender": "Male · Presentation", "language_codes": ["en-US"]},
+    {"name": "coral", "gender": "Female", "language_codes": ["en-US"]},
+    {"name": "sage", "gender": "Female", "language_codes": ["en-US"]},
+    {"name": "alloy", "gender": "Neutral", "language_codes": ["en-US"]},
+    {"name": "ash", "gender": "Male", "language_codes": ["en-US"]},
+    {"name": "ballad", "gender": "Male", "language_codes": ["en-US"]},
+    {"name": "echo", "gender": "Male", "language_codes": ["en-US"]},
+    {"name": "fable", "gender": "Neutral", "language_codes": ["en-US"]},
+    {"name": "nova", "gender": "Female", "language_codes": ["en-US"]},
+    {"name": "onyx", "gender": "Male", "language_codes": ["en-US"]},
+    {"name": "shimmer", "gender": "Female", "language_codes": ["en-US"]},
+    {"name": "verse", "gender": "Male", "language_codes": ["en-US"]},
 ]
 
 
@@ -123,16 +146,41 @@ def _pick_step_narration_text(step: StoryboardStep, overrides: Mapping[str, str]
 
 
 def create_tts_engine(settings: Settings, options: RunOptions | None = None) -> TTSEngine:
-    """Create either `GeminiTTSEngine` or `StubTTSEngine` from settings + per-run options."""
+    """Create OpenAITTSEngine, GeminiTTSEngine, or StubTTSEngine from settings + per-run options."""
     model = (options.tts_model if options and options.tts_model else None) or settings.gemini_tts_model
     voice = (options.tts_voice if options and options.tts_voice else None) or settings.gemini_tts_voice
     style = (options.tts_style if options and options.tts_style else None) or settings.gemini_tts_style
     use_stub = (options.use_stub if options else False) or settings.use_stub_clients
-    api_key = settings.resolved_gemini_key()
 
-    if use_stub or not api_key:
-        if not use_stub and not api_key:
-            logger.warning("GEMINI_API_KEY not configured; falling back to offline StubTTSEngine.")
+    if use_stub:
+        return StubTTSEngine()
+
+    if is_openai_tts_model(model):
+        openai_key = settings.resolved_openai_key()
+        if not openai_key:
+            logger.warning("OPENAI_API_KEY not configured for OpenAI TTS; falling back to offline StubTTSEngine.")
+            return StubTTSEngine()
+        return OpenAITTSEngine(
+            api_key=openai_key,
+            model=model,
+            default_voice=voice,
+            default_style=style,
+            cache_dir=settings.gemini_tts_cache_dir,
+        )
+
+    api_key = settings.resolved_gemini_key()
+    if not api_key:
+        openai_key = settings.resolved_openai_key()
+        if openai_key:
+            logger.info("GEMINI_API_KEY not configured; using OpenAITTSEngine (gpt-4o-mini-tts) backup.")
+            return OpenAITTSEngine(
+                api_key=openai_key,
+                model="gpt-4o-mini-tts",
+                default_voice="marin",
+                default_style=style,
+                cache_dir=settings.gemini_tts_cache_dir,
+            )
+        logger.warning("GEMINI_API_KEY not configured; falling back to offline StubTTSEngine.")
         return StubTTSEngine()
 
     return GeminiTTSEngine(
@@ -199,19 +247,32 @@ def synthesize_voice_preview(
         )
         return Path(clip.file_path)
 
-    api_key = settings.resolved_gemini_key()
-    if not api_key:
-        raise RuntimeError(
-            "GEMINI_API_KEY is not configured in .env. Add your key in .env to preview live Gemini TTS voices."
+    if is_openai_tts_model(selected_model):
+        openai_key = settings.resolved_openai_key()
+        if not openai_key:
+            raise RuntimeError(
+                "OPENAI_API_KEY is not configured in .env. Add your key in .env to preview OpenAI TTS voices."
+            )
+        engine: TTSEngine = OpenAITTSEngine(
+            api_key=openai_key,
+            model=selected_model,
+            default_voice=clean_voice,
+            default_style=selected_style,
+            cache_dir=settings.gemini_tts_cache_dir,
         )
-
-    engine = GeminiTTSEngine(
-        api_key=api_key,
-        model=selected_model,
-        default_voice=clean_voice,
-        default_style=selected_style,
-        cache_dir=settings.gemini_tts_cache_dir,
-    )
+    else:
+        api_key = settings.resolved_gemini_key()
+        if not api_key:
+            raise RuntimeError(
+                "GEMINI_API_KEY is not configured in .env. Add your key in .env to preview live Gemini TTS voices."
+            )
+        engine = GeminiTTSEngine(
+            api_key=api_key,
+            model=selected_model,
+            default_voice=clean_voice,
+            default_style=selected_style,
+            cache_dir=settings.gemini_tts_cache_dir,
+        )
     clip = engine.synthesize(
         step_id=1,
         text=sample_text,

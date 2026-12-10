@@ -33,7 +33,7 @@ def test_alembic_upgrade_head_creates_schema(tmp_path: Path) -> None:
     engine = create_engine(f"sqlite:///{db_path.as_posix()}")
     tables = set(inspect(engine).get_table_names())
     engine.dispose()
-    assert {"runs", "step_logs", "artifacts"}.issubset(tables)
+    assert {"runs", "step_logs", "artifacts", "video_edits"}.issubset(tables)
 
 
 @pytest.mark.asyncio
@@ -229,3 +229,39 @@ async def test_full_run_through_fastapi_and_sse_with_zero_secret_leakage(tmp_pat
                 active_cancel = await client.post(f"/runs/{ctrl_id}/cancel")
                 assert active_cancel.status_code == 200
                 assert active_cancel.json()["status"] == "cancelled"
+
+                # Resolve with AI + Scan lifecycle on blocking/warning plan
+                dirty_resp = await client.post(
+                    "/runs",
+                    json={
+                        "target_url": f"{server.base_url}/settings",
+                        "doc_text": '# Blocking Scan Flow\n1. Enter Contact Name\n2. Click "Save Settings"\n3. Click "Delete Workspace"\n',
+                        "options": {"fps": 30, "use_stub": True, "headless": True, "test_environment": True},
+                    },
+                )
+                assert dirty_resp.status_code == 201
+                dirty_id = dirty_resp.json()["id"]
+                assert any(a["severity"] == "blocking" for a in dirty_resp.json()["plan"]["ambiguities"])
+
+                resolve_resp = await client.post(f"/runs/{dirty_id}/resolve", json={})
+                assert resolve_resp.status_code == 200
+                scan_after_resolve = await client.post(f"/runs/{dirty_id}/scan", json={})
+                assert scan_after_resolve.status_code == 200
+                scan_payload = scan_after_resolve.json()
+                assert scan_payload["has_issues"] is True
+                assert scan_payload["blocking_count"] == 1
+                assert scan_payload["plan"]["missing_data_step_ids"] == []
+
+                confirmed_steps = [
+                    {**s, "confirmed": True} for s in scan_payload["plan"]["steps"]
+                ]
+                clean_scan = await client.post(
+                    f"/runs/{dirty_id}/scan",
+                    json={"steps": confirmed_steps},
+                )
+                assert clean_scan.status_code == 200
+                clean_payload = clean_scan.json()
+                assert clean_payload["has_issues"] is False
+                assert clean_payload["blocking_count"] == 0
+                assert clean_payload["warning_count"] == 0
+                assert "no warnings" in clean_payload["message"].lower()

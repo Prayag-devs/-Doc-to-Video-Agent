@@ -1,26 +1,80 @@
 """Gemini 3.8 TTS narration, timeline synchronization, and FFmpeg muxing package."""
 
+from .audio_analyzer import (
+    AudioActivityWindow,
+    AudioAnalysisReport,
+    align_segment_bounds_to_speech,
+    analyze_wav_activity,
+    trim_wav_silence,
+)
 from .audio_muxer import (
     FFmpegMuxError,
+    MediaProbeInfo,
     concat_videos,
     export_timeline_audio,
+    extract_audio_for_stt,
+    fit_segment_tempos,
     mux_audio_with_video,
+    probe_media_info,
     probe_video_duration_ms,
+    replace_video_audio_copy,
+    split_audio_chunks,
 )
 from .audio_sync import AudioTimelineEvent, AudioTimelineTracker
-from .tts_engine import AudioClip, GeminiTTSEngine, StubTTSEngine, TTSEngine, VoiceInfo
+from .music_library import (
+    COPYRIGHT_SAFE_MUSIC_CATALOG,
+    DEFAULT_LOCAL_MUSIC_DIR,
+    BackgroundMusicTrack,
+    LicenseStatus,
+    get_music_track,
+    render_music_track_wav,
+    scan_local_audio_directory,
+)
+from .tts_engine import (
+    OPENAI_TTS_MODELS,
+    OPENAI_TTS_VOICES,
+    AudioClip,
+    GeminiTTSEngine,
+    OpenAITTSEngine,
+    StubTTSEngine,
+    TTSEngine,
+    VoiceInfo,
+    is_openai_tts_model,
+)
 
 __all__ = [
+    "COPYRIGHT_SAFE_MUSIC_CATALOG",
+    "DEFAULT_LOCAL_MUSIC_DIR",
+    "OPENAI_TTS_MODELS",
+    "OPENAI_TTS_VOICES",
+    "AudioActivityWindow",
+    "AudioAnalysisReport",
     "AudioClip",
     "AudioTimelineEvent",
     "AudioTimelineTracker",
+    "BackgroundMusicTrack",
     "FFmpegMuxError",
     "GeminiTTSEngine",
+    "LicenseStatus",
+    "MediaProbeInfo",
+    "OpenAITTSEngine",
     "StubTTSEngine",
     "TTSEngine",
     "VoiceInfo",
+    "align_segment_bounds_to_speech",
+    "analyze_wav_activity",
     "concat_videos",
     "export_timeline_audio",
+    "extract_audio_for_stt",
+    "fit_segment_tempos",
+    "get_music_track",
+    "is_openai_tts_model",
     "mux_audio_with_video",
+    "probe_media_info",
     "probe_video_duration_ms",
+    "render_music_track_wav",
+    "replace_video_audio_copy",
+    "scan_local_audio_directory",
+    "split_audio_chunks",
+    "trim_wav_silence",
 ]

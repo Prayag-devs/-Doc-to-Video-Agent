@@ -7,10 +7,13 @@ import asyncio
 import contextlib
 import random
 import re
+import secrets
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
+from urllib.parse import urlparse
 
 from playwright._impl._api_structures import StorageState
 from playwright.async_api import (
@@ -410,11 +413,223 @@ def resolve_locator(page: Page, loc: StructuredLocator) -> Locator:
     return pw_loc
 
 
+async def _build_exact_locator_for_element(
+    page: Page,
+    ref_loc: Locator,
+) -> StructuredLocator | None:
+    """Construct an exact, modal-scoped StructuredLocator matching the live DOM node at `ref_loc`."""
+    try:
+        meta = await ref_loc.evaluate(
+            """el => {
+                if (!el) return null;
+                const isVis = (node) => {
+                    if (!node) return false;
+                    const st = window.getComputedStyle(node);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    const r = node.getBoundingClientRect();
+                    return r.width > 1 && r.height > 1;
+                };
+                const modals = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')].filter(isVis);
+                const ownerModal = el.closest('[role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+                const modalIdx = ownerModal ? modals.indexOf(ownerModal) : -1;
+                const tag = (el.tagName || 'input').toLowerCase();
+                const role = (el.getAttribute('role') || '').toLowerCase();
+                const inModal = modalIdx >= 0;
+                const scopeRoot = inModal ? ownerModal : document;
+                const selCandidates = [];
+                const testId = el.getAttribute('data-testid');
+                if (testId) selCandidates.push({strategy: 'get_by_test_id', value: testId, requireUnique: true});
+                const ariaLabel = el.getAttribute('aria-label');
+                if (ariaLabel) selCandidates.push({strategy: 'get_by_label', value: ariaLabel, requireUnique: true});
+                const idAttr = el.getAttribute('id');
+                if (idAttr && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(idAttr)) {
+                    selCandidates.push({strategy: 'locator', value: '#' + idAttr, requireUnique: true});
+                }
+                const ph = el.getAttribute('placeholder');
+                if (ph) selCandidates.push({strategy: 'get_by_placeholder', value: ph, requireUnique: true});
+                const nameAttr = el.getAttribute('name');
+                if (nameAttr) {
+                    selCandidates.push({strategy: 'locator', value: `${tag}[name="${nameAttr.replace(/"/g, '\\"')}"]`, requireUnique: true});
+                }
+                const scopedTagSel = tag === 'input'
+                    ? 'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"])'
+                    : tag;
+                const list = [...scopeRoot.querySelectorAll(scopedTagSel)].filter(isVis);
+                const idx = list.indexOf(el);
+                if (idx >= 0) {
+                    selCandidates.push({
+                        strategy: 'locator',
+                        value: scopedTagSel,
+                        nth: idx,
+                        scopedDialog: inModal,
+                        modalIdx: Math.max(0, modalIdx),
+                    });
+                }
+                return selCandidates;
+            }"""
+        )
+    except Exception:
+        return None
+    if not isinstance(meta, list):
+        return None
+    for cand in meta:
+        if not isinstance(cand, dict):
+            continue
+        strategy = cand.get("strategy")
+        value = cand.get("value")
+        if not isinstance(strategy, str) or not isinstance(value, str):
+            continue
+        within = (
+            StructuredLocator(
+                strategy="locator",
+                value='[role="dialog"], [role="alertdialog"], [aria-modal="true"]',
+                nth=cand.get("modalIdx") if isinstance(cand.get("modalIdx"), int) else 0,
+            )
+            if cand.get("scopedDialog")
+            else None
+        )
+        loc_obj = StructuredLocator(
+            strategy=cast(LocatorStrategy, strategy),
+            value=value,
+            within=within,
+            nth=cand.get("nth") if isinstance(cand.get("nth"), int) else None,
+        )
+        try:
+            resolved = resolve_locator(page, loc_obj)
+            cnt = await resolved.count()
+            if cnt == 0:
+                continue
+            if cand.get("requireUnique") and cnt > 1:
+                continue
+            target = resolved.first if loc_obj.nth is None else resolved
+            handle = await ref_loc.element_handle(timeout=1_000)
+            if handle is not None:
+                try:
+                    same = bool(await target.evaluate("(el, refEl) => el === refEl", handle))
+                finally:
+                    await handle.dispose()
+                if same:
+                    return loc_obj
+        except Exception:
+            continue
+    return None
+
+
 async def normalize_ref_to_locator(page: Page, ref: str) -> StructuredLocator:
-    """Convert an AI aria_snapshot `ref` into a serializable `StructuredLocator`."""
+    """Convert an AI aria_snapshot `ref` into a verified, modal-safe `StructuredLocator`."""
     normalized = await page.get_by_ref(ref).normalize()
     code = str(normalized)
-    return parse_normalized_locator(code)
+    parsed = parse_normalized_locator(code)
+    ref_loc = page.get_by_ref(ref).first
+
+    needs_exact = parsed.strategy == "get_by_role" and parsed.name is None and parsed.within is None
+    if not needs_exact:
+        with contextlib.suppress(Exception):
+            resolved = resolve_locator(page, parsed).first
+            handle = await ref_loc.element_handle(timeout=1_000)
+            if handle is not None:
+                try:
+                    if bool(await resolved.evaluate("(el, refEl) => el === refEl", handle)):
+                        return parsed
+                finally:
+                    await handle.dispose()
+            needs_exact = True
+
+    if needs_exact:
+        exact_loc = await _build_exact_locator_for_element(page, ref_loc)
+        if exact_loc is not None:
+            return exact_loc
+    return parsed
+
+
+async def is_locator_outside_open_modal(page: Page, loc: StructuredLocator, step_context: str = "") -> bool:
+    """Return True if a modal dialog is open, `step_context` is in-modal, yet `loc` hits outside the modal."""
+    ctx_low = step_context.lower()
+    if any(kw in ctx_low for kw in ("outside", "toolbar", "table search", "main content", "background")):
+        return False
+    try:
+        pw_loc = resolve_locator(page, loc)
+        if await pw_loc.count() == 0:
+            return False
+        handle = await pw_loc.first.element_handle(timeout=1_000)
+        if handle is None:
+            return False
+        try:
+            return bool(
+                await page.evaluate(
+                    """el => {
+                        const isVis = (n) => {
+                            if (!n) return false;
+                            const st = window.getComputedStyle(n);
+                            if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                            const r = n.getBoundingClientRect();
+                            return r.width > 10 && r.height > 10;
+                        };
+                        const modals = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')].filter(isVis);
+                        if (modals.length === 0) return false;
+                        return !Boolean(el.closest('[role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
+                    }""",
+                    handle,
+                )
+            )
+        finally:
+            await handle.dispose()
+    except Exception:
+        return False
+
+
+async def extract_empty_required_modal_fields(page: Page, alert_text: str = "") -> list[str]:
+    """Return labels of empty required/invalid inputs (or fields named in `alert_text`) inside an open dialog or form."""
+    try:
+        raw = await page.evaluate(
+            """({alertText}) => {
+                const isVis = (n) => {
+                    if (!n) return false;
+                    const st = window.getComputedStyle(n);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    const r = n.getBoundingClientRect();
+                    return r.width > 2 && r.height > 2;
+                };
+                const modals = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')].filter(isVis);
+                const root = modals.length > 0 ? modals[modals.length - 1] : document.querySelector('form');
+                if (!root) return [];
+                const alertLower = String(alertText || '').toLowerCase();
+                const out = [];
+                const sels = 'input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"]), textarea, select, [role="combobox"]';
+                for (const el of root.querySelectorAll(sels)) {
+                    if (!isVis(el) || el.disabled) continue;
+                    let lbl = el.getAttribute('aria-label') || '';
+                    if (!lbl && el.labels && el.labels[0]) lbl = el.labels[0].innerText || '';
+                    if (!lbl && el.parentElement) {
+                        const lb = el.parentElement.querySelector('label');
+                        if (lb) lbl = lb.innerText || '';
+                    }
+                    if (!lbl && el.previousElementSibling && !el.previousElementSibling.matches('input,select,textarea,button')) {
+                        lbl = el.previousElementSibling.innerText || '';
+                    }
+                    if (!lbl) lbl = el.getAttribute('placeholder') || el.getAttribute('name') || '';
+                    lbl = lbl.replace(/\\*+/g, '').replace(/\\s+/g, ' ').trim();
+                    const lblLow = lbl.toLowerCase();
+                    const lblWords = lbl.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ').toLowerCase().trim();
+                    const mentionedInAlert = Boolean(
+                        (lblLow.length >= 3 && alertLower.includes(lblLow)) ||
+                        (lblWords.length >= 3 && alertLower.includes(lblWords))
+                    );
+                    const isReq = el.required || el.getAttribute('aria-required') === 'true' || el.getAttribute('aria-invalid') === 'true';
+                    const wrapText = (el.parentElement?.innerText || '') + ' ' + (el.closest('div')?.previousElementSibling?.innerText || '');
+                    const hasStar = wrapText.includes('*');
+                    if (!isReq && !hasStar && !mentionedInAlert) continue;
+                    const val = ('value' in el ? String(el.value || '') : (el.innerText || '')).trim();
+                    if (val && el.getAttribute('aria-invalid') !== 'true' && !mentionedInAlert) continue;
+                    if (lbl && !out.includes(lbl)) out.push(lbl);
+                }
+                return out;
+            }""",
+            {"alertText": alert_text},
+        )
+        return [str(x) for x in raw] if isinstance(raw, list) else []
+    except Exception:
+        return []
 
 
 CURSOR_INIT_SCRIPT = """
@@ -632,9 +847,12 @@ async def _has_open_dropdown_popup(page: Page) -> bool:
             await page.evaluate(
                 """(sel) => {
                     for (const el of document.querySelectorAll(sel)) {
+                        if (el.getAttribute('data-state') === 'closed') continue;
+                        if (el.closest('[data-state="closed"], [aria-hidden="true"], [data-aria-hidden="true"], [inert], [data-sidebar], aside, nav')) continue;
                         const st = window.getComputedStyle(el);
                         if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
                         const r = el.getBoundingClientRect();
+                        if (r.height > window.innerHeight * 0.85) continue;
                         if (r.width > 4 && r.height > 4) return true;
                     }
                     return false;
@@ -659,23 +877,33 @@ async def _mark_floating_popover_items(page: Page) -> None:
                 }
                 const isVis = (el) => {
                     if (!el) return false;
+                    if (el.closest('[data-state="closed"], [aria-hidden="true"], [data-aria-hidden="true"], [inert], [data-sidebar], aside, nav, header, footer')) return false;
                     const st = window.getComputedStyle(el);
                     if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
                     const r = el.getBoundingClientRect();
                     return r.width > 4 && r.height > 4;
                 };
+                const isUnoccluded = (item) => {
+                    const r = item.getBoundingClientRect();
+                    const cx = Math.min(window.innerWidth - 2, Math.max(2, r.left + r.width / 2));
+                    const cy = Math.min(window.innerHeight - 2, Math.max(2, r.top + r.height / 2));
+                    const topEl = document.elementFromPoint(cx, cy);
+                    if (!topEl) return true;
+                    return topEl === item || item.contains(topEl) || topEl.contains(item);
+                };
                 const skipBtnRe = /^(close|cancel|save|submit|apply|clear|reset|ok|back|\\+\\s*add)$/i;
                 const popovers = [];
                 for (const el of document.querySelectorAll('div, ul, section')) {
                     if (!isVis(el)) continue;
-                    if (el.closest('nav, header, footer')) continue;
+                    if (el.hasAttribute('data-sidebar') || el.getAttribute('role') === 'dialog' || el.getAttribute('role') === 'alertdialog') continue;
                     const st = window.getComputedStyle(el);
                     const cls = (el.className && typeof el.className === 'string') ? el.className.toLowerCase() : '';
                     const isFloating = st.position === 'fixed' || st.position === 'absolute';
                     const looksMenu = cls.includes('dropdown') || cls.includes('popover') || cls.includes('listbox') || cls.includes('select') || cls.includes('menu');
                     if (!isFloating && !looksMenu) continue;
                     const r = el.getBoundingClientRect();
-                    if (r.height > 620 && r.width > 700) continue;
+                    if (r.height > Math.min(620, window.innerHeight * 0.82)) continue;
+                    if (r.height > 520 && r.width > 650) continue;
                     const candidates = el.querySelectorAll('li, button, label, [role="checkbox"], [tabindex="0"], div.cursor-pointer');
                     if (candidates.length >= 1 && candidates.length <= 120) {
                         popovers.push({el, candidates: [...candidates]});
@@ -685,7 +913,7 @@ async def _mark_floating_popover_items(page: Page) -> None:
                 for (const {el, candidates} of popovers) {
                     let markedHere = 0;
                     for (const item of candidates) {
-                        if (!isVis(item)) continue;
+                        if (!isVis(item) || !isUnoccluded(item)) continue;
                         if (item.disabled || item.getAttribute('aria-disabled') === 'true') continue;
                         const txt = (item.innerText || item.textContent || '').replace(/\\s+/g, ' ').trim();
                         if (!txt || txt.length > 90 || skipBtnRe.test(txt)) continue;
@@ -702,7 +930,7 @@ async def _mark_floating_popover_items(page: Page) -> None:
 
 
 async def _collect_visible_dropdown_items(page: Page) -> list[tuple[int, str]]:
-    """Return `(dom_index, label_text)` pairs for visible, enabled, non-placeholder items in open dropdowns."""
+    """Return `(dom_index, label_text)` pairs for visible, uncovered, non-placeholder items in open dropdowns."""
     async def _scan() -> list[tuple[int, str]]:
         try:
             raw = await page.evaluate(
@@ -714,10 +942,21 @@ async def _collect_visible_dropdown_items(page: Page) -> list[tuple[int, str]]:
                         if (el.disabled || el.getAttribute('aria-disabled') === 'true' || el.getAttribute('data-disabled') === 'true') {
                             continue;
                         }
+                        if (el.closest('[data-state="closed"], [aria-hidden="true"], [data-aria-hidden="true"], [inert], [data-sidebar], aside, nav')) {
+                            continue;
+                        }
                         const st = window.getComputedStyle(el);
                         if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
                         const r = el.getBoundingClientRect();
                         if (r.width <= 2 || r.height <= 2) continue;
+                        if (r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth) {
+                            const cx = Math.min(window.innerWidth - 2, Math.max(2, r.left + r.width / 2));
+                            const cy = Math.min(window.innerHeight - 2, Math.max(2, r.top + r.height / 2));
+                            const topEl = document.elementFromPoint(cx, cy);
+                            if (topEl && topEl !== el && !el.contains(topEl) && !topEl.contains(el)) {
+                                continue;
+                            }
+                        }
                         const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
                         if (txt) out.push([idx, txt]);
                     }
@@ -791,13 +1030,15 @@ async def select_dropdown_option(loc: Locator, option_query: str, *, timeout_ms:
     prefer_random = _is_random_or_preloaded_hint(clean_query)
 
     cur_val, is_disabled = await read_control_value(loc)
-    popup_open = await _has_open_dropdown_popup(page)
-    if cur_val and (is_disabled or not popup_open):
+    if cur_val:
         if is_disabled:
             return cur_val
-        if _option_matches_query(cur_val, clean_query):
+        popup_open = await _has_open_dropdown_popup(page)
+        if not popup_open and not prefer_random and _option_matches_query(cur_val, clean_query):
             return cur_val
-        if prefer_random and ("preloaded" in clean_query.lower() or "already" in clean_query.lower() or "continue" in clean_query.lower()):
+        if not popup_open and prefer_random and (
+            "preloaded" in clean_query.lower() or "already" in clean_query.lower() or "continue" in clean_query.lower()
+        ):
             return cur_val
 
     if not prefer_random:
@@ -1728,6 +1969,150 @@ def compact_aria_snapshot(snapshot_text: str, max_chars: int = 16_000) -> str:
         else other_text[:remaining]
     )
     return f"{dialog_section}\n\n{context_slice}"[:max_chars]
+
+
+def _domain_from_url(target_url: str) -> str:
+    host = (urlparse(target_url).hostname or "").strip().lower()
+    if host and "." in host and not host.replace(".", "").isdigit():
+        return host
+    slug = re.sub(r"[^a-z0-9]+", "-", host).strip("-") or "app"
+    return f"{slug}.local"
+
+
+def _pick_dom_number(min_raw: str, max_raw: str, step_raw: str) -> str:
+    rng = random.SystemRandom()
+    low: float | None = None
+    high: float | None = None
+    with contextlib.suppress(ValueError):
+        if min_raw:
+            low = float(min_raw)
+    with contextlib.suppress(ValueError):
+        if max_raw:
+            high = float(max_raw)
+    if low is not None and high is not None and high >= low:
+        val = low + (high - low) * 0.5
+    elif low is not None:
+        val = low + rng.randint(1, 20)
+    elif high is not None:
+        val = max(0.0, high - rng.randint(1, 10))
+    else:
+        val = float(rng.randint(11, 89))
+
+    if step_raw and step_raw != "any":
+        with contextlib.suppress(ValueError):
+            step_num = float(step_raw)
+            if step_num > 0:
+                base = low or 0.0
+                val = base + round((val - base) / step_num) * step_num
+                if float(val).is_integer():
+                    return str(int(val))
+                return f"{val:.2f}".rstrip("0").rstrip(".")
+    return str(int(val)) if float(val).is_integer() else f"{val:.2f}".rstrip("0").rstrip(".")
+
+
+def _pick_dom_date(min_raw: str, max_raw: str) -> str:
+    chosen = datetime.now(UTC).date()
+    with contextlib.suppress(ValueError):
+        if min_raw:
+            chosen = max(chosen, date.fromisoformat(min_raw[:10]))
+    with contextlib.suppress(ValueError):
+        if max_raw:
+            chosen = min(chosen, date.fromisoformat(max_raw[:10]))
+    return chosen.isoformat()
+
+
+async def infer_input_value_from_dom(
+    loc: Locator,
+    *,
+    step_title: str = "",
+    target_description: str = "",
+    target_url: str = "",
+) -> str | None:
+    """Inspect live HTML input metadata/constraints/datalist to generate a valid non-hardcoded value."""
+    try:
+        meta = await loc.first.evaluate(
+            """el => {
+                if (!el) return null;
+                let lbl = el.getAttribute('aria-label') || '';
+                if (!lbl && el.labels && el.labels[0]) lbl = el.labels[0].innerText || '';
+                if (!lbl && el.parentElement) {
+                    const lb = el.parentElement.querySelector('label');
+                    if (lb) lbl = lb.innerText || '';
+                }
+                const listId = el.getAttribute('list');
+                const dl = listId ? document.getElementById(listId) : null;
+                const datalist = dl ? [...dl.querySelectorAll('option')].map(o => String(o.value || o.textContent || '').trim()).filter(Boolean) : [];
+                return {
+                    tag: (el.tagName || '').toLowerCase(),
+                    type: (el.getAttribute('type') || el.type || 'text').toLowerCase(),
+                    name: String(el.getAttribute('name') || ''),
+                    id: String(el.getAttribute('id') || ''),
+                    placeholder: String(el.getAttribute('placeholder') || ''),
+                    min: String(el.getAttribute('min') || ''),
+                    max: String(el.getAttribute('max') || ''),
+                    step: String(el.getAttribute('step') || ''),
+                    minLength: Number(el.minLength > 0 ? el.minLength : 0),
+                    maxLength: Number(el.maxLength > 0 && el.maxLength < 10000 ? el.maxLength : 0),
+                    labelText: lbl.replace(/\\s+/g, ' ').trim(),
+                    datalist: datalist.slice(0, 30),
+                };
+            }"""
+        )
+    except Exception:
+        return None
+    if not isinstance(meta, dict):
+        return None
+
+    datalist = [str(v) for v in (meta.get("datalist") or []) if not _is_placeholder_option(str(v))]
+    if datalist:
+        return random.choice(datalist)
+
+    input_type = str(meta.get("type") or "text").lower()
+    dom_ctx = " ".join(
+        str(meta.get(k) or "") for k in ("labelText", "placeholder", "name", "id")
+    ).strip()
+    combined = f"{dom_ctx} {step_title} {target_description}".lower()
+    suffix = secrets.token_hex(2)
+    rng = random.SystemRandom()
+    now_dt = datetime.now(UTC)
+    max_len = int(meta.get("maxLength") or 0)
+    min_len = int(meta.get("minLength") or 0)
+
+    if input_type == "url" or any(k in combined for k in ("website", "homepage", "url")):
+        value = target_url or f"https://{_domain_from_url(target_url)}"
+    elif input_type == "email" or "email" in combined or "e-mail" in combined:
+        value = f"qa.{suffix}@{_domain_from_url(target_url)}"
+    elif input_type == "date":
+        value = _pick_dom_date(str(meta.get("min") or ""), str(meta.get("max") or ""))
+    elif input_type == "datetime-local":
+        d_str = _pick_dom_date(str(meta.get("min") or ""), str(meta.get("max") or ""))
+        value = f"{d_str}T{now_dt.strftime('%H:%M')}"
+    elif input_type == "month":
+        value = now_dt.strftime("%Y-%m")
+    elif input_type == "time":
+        value = now_dt.strftime("%H:%M")
+    elif input_type in {"number", "range"} or any(
+        re.search(rf"\b{k}\b", combined) for k in ("price", "amount", "cost", "qty", "quantity", "count", "age", "life", "percent")
+    ):
+        value = _pick_dom_number(str(meta.get("min") or ""), str(meta.get("max") or ""), str(meta.get("step") or ""))
+    elif input_type == "tel" or any(re.search(rf"\b{k}\b", combined) for k in ("phone", "mobile", "tel", "fax")):
+        digits = "".join(str(rng.randint(2, 9)) if i in (0, 3) else str(rng.randint(0, 9)) for i in range(10))
+        value = digits[: max_len or 10]
+    elif "date" in combined:
+        value = _pick_dom_date(str(meta.get("min") or ""), str(meta.get("max") or ""))
+    else:
+        raw_label = str(meta.get("labelText") or target_description or step_title or "Entry")
+        words = re.findall(r"[A-Za-z0-9]+", raw_label)
+        skip = {"enter", "fill", "type", "input", "provide", "the", "a", "an", "into", "field"}
+        meaningful = [w for w in words if w.lower() not in skip][:3]
+        base = " ".join(meaningful) if meaningful else "Entry"
+        value = f"{base} {suffix}"
+
+    if min_len > 0 and len(value) < min_len:
+        value = (value + secrets.token_hex(min_len)).strip()[: max(min_len, len(value))]
+    if max_len > 0 and len(value) > max_len:
+        value = value[:max_len].strip() or suffix[:max_len]
+    return value
 
 
 def storage_state_from_dict(raw: Mapping[str, Any]) -> StorageState:

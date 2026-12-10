@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
 from app.agents.fallback import OpenAIVisionFallback, VisionFallback
-from app.agents.planner import OpenAIPlanner, Planner, StubPlanner
+from app.agents.planner import OpenAIPlanner, Planner, StubPlanner, scan_plan_issues
 from app.agents.supervisor import (
     EventSink,
     HandoffWaiter,
@@ -32,7 +32,14 @@ from app.core.budgets import Budgets
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
 from app.db.models import ArtifactRecord, RunRecord, StepLogRecord
-from app.models.plan import Plan, PlanPromptRequest, PlanUpdateRequest
+from app.models.plan import (
+    Plan,
+    PlanPromptRequest,
+    PlanResolveRequest,
+    PlanScanRequest,
+    PlanScanResponse,
+    PlanUpdateRequest,
+)
 from app.models.run import (
     ArtifactInfo,
     HandoffInfo,
@@ -124,6 +131,14 @@ class RunExecutor(ABC):
     @abstractmethod
     async def prompt_plan(self, run_id: str, req: PlanPromptRequest) -> Plan:
         """Refine an existing plan from a user prompt and/or apply agent test data."""
+
+    @abstractmethod
+    async def resolve_plan(self, run_id: str, req: PlanResolveRequest) -> Plan:
+        """Use AI to resolve blocking errors or warnings inside an existing plan."""
+
+    @abstractmethod
+    async def scan_plan(self, run_id: str, req: PlanScanRequest | None = None) -> PlanScanResponse:
+        """Scan an existing plan for blocking errors, missing fields, and warnings."""
 
     @abstractmethod
     async def start_run(self, run_id: str) -> RunDetail:
@@ -322,7 +337,9 @@ class AsyncioRunExecutor(RunExecutor):
             if record.plan_json is None:
                 raise RunStateError("Run has no existing plan.")
             current = Plan.model_validate(record.plan_json)
-            updated = current.model_copy(
+            current_opts = RunOptions.model_validate(record.options_json or {})
+            rt = self._get_or_create_runtime(run_id)
+            draft = current.model_copy(
                 update={
                     "steps": [
                         s.model_copy(update={"order": idx})
@@ -334,6 +351,12 @@ class AsyncioRunExecutor(RunExecutor):
                     "notes": update.notes if update.notes is not None else current.notes,
                 }
             )
+            updated = scan_plan_issues(
+                draft,
+                secret_keys=rt.vault.keys(),
+                test_environment=current_opts.test_environment,
+                fresh_scan=False,
+            )
             record.plan_json = updated.model_dump(mode="json")
             if (
                 update.narrate is not None
@@ -341,7 +364,6 @@ class AsyncioRunExecutor(RunExecutor):
                 or update.tts_voice is not None
                 or update.tts_style is not None
             ):
-                current_opts = RunOptions.model_validate(record.options_json or {})
                 opt_updates: dict[str, object] = {}
                 if update.narrate is not None:
                     opt_updates["narrate"] = update.narrate
@@ -354,8 +376,7 @@ class AsyncioRunExecutor(RunExecutor):
                 record.options_json = current_opts.model_copy(update=opt_updates).model_dump(mode="json")
             record.updated_at = datetime.now(UTC)
             await session.commit()
-            if run_id in self._runtimes:
-                self._runtimes[run_id].plan = updated
+            rt.plan = updated
             return updated
 
     async def prompt_plan(self, run_id: str, req: PlanPromptRequest) -> Plan:
@@ -387,6 +408,95 @@ class AsyncioRunExecutor(RunExecutor):
             await session.commit()
             rt.plan = updated
             return updated
+
+    async def resolve_plan(self, run_id: str, req: PlanResolveRequest) -> Plan:
+        self._refresh_settings()
+        async with self._session_factory() as session:
+            record = await session.get(RunRecord, run_id)
+            if record is None:
+                raise RunNotFoundError(f"Run {run_id!r} not found.")
+            if record.status not in {RunStatus.PENDING.value, RunStatus.PLANNED.value}:
+                raise RunStateError(f"Cannot resolve plan while run is in status {record.status!r}.")
+            if record.plan_json is None:
+                raise RunStateError("Run has no existing plan.")
+            current = Plan.model_validate(record.plan_json)
+            options = RunOptions.model_validate(record.options_json or {})
+            rt = self._get_or_create_runtime(run_id)
+            planner = self._build_planner(options)
+            resolved = await planner.resolve_plan_issues(
+                plan=current,
+                doc_text=record.doc_text,
+                secret_keys=rt.vault.keys(),
+                test_environment=options.test_environment,
+                step_id=req.step_id,
+                issue_message=req.issue_message,
+                prompt=req.prompt,
+            )
+            record.plan_json = resolved.model_dump(mode="json")
+            record.updated_at = datetime.now(UTC)
+            await session.commit()
+            rt.plan = resolved
+            return resolved
+
+    async def scan_plan(self, run_id: str, req: PlanScanRequest | None = None) -> PlanScanResponse:
+        self._refresh_settings()
+        async with self._session_factory() as session:
+            record = await session.get(RunRecord, run_id)
+            if record is None:
+                raise RunNotFoundError(f"Run {run_id!r} not found.")
+            if record.status not in {RunStatus.PENDING.value, RunStatus.PLANNED.value}:
+                raise RunStateError(f"Cannot scan plan while run is in status {record.status!r}.")
+            if record.plan_json is None:
+                raise RunStateError("Run has no existing plan.")
+            current = Plan.model_validate(record.plan_json)
+            if req is not None and (req.steps is not None or req.notes is not None):
+                current = current.model_copy(
+                    update={
+                        "steps": (
+                            [s.model_copy(update={"order": idx}) for idx, s in enumerate(req.steps, start=1)]
+                            if req.steps is not None
+                            else current.steps
+                        ),
+                        "notes": req.notes if req.notes is not None else current.notes,
+                    }
+                )
+            options = RunOptions.model_validate(record.options_json or {})
+            rt = self._get_or_create_runtime(run_id)
+            planner = self._build_planner(options)
+            scanned = await planner.scan_plan(
+                plan=current,
+                doc_text=record.doc_text,
+                secret_keys=rt.vault.keys(),
+                test_environment=options.test_environment,
+            )
+            record.plan_json = scanned.model_dump(mode="json")
+            record.updated_at = datetime.now(UTC)
+            await session.commit()
+            rt.plan = scanned
+
+            blocking_count = sum(1 for a in scanned.ambiguities if a.severity == "blocking")
+            warning_count = sum(1 for a in scanned.ambiguities if a.severity == "warning")
+            missing_data_count = len(scanned.missing_data_step_ids)
+            has_issues = bool(blocking_count or warning_count or missing_data_count)
+            if not has_issues:
+                message = "There are no warnings — plan scan passed cleanly."
+            else:
+                parts: list[str] = []
+                if blocking_count:
+                    parts.append(f"{blocking_count} blocking error(s)")
+                if warning_count:
+                    parts.append(f"{warning_count} warning(s)")
+                elif missing_data_count:
+                    parts.append(f"{missing_data_count} field(s) missing input")
+                message = f"Scan found {', '.join(parts)}."
+            return PlanScanResponse(
+                plan=scanned,
+                blocking_count=blocking_count,
+                warning_count=warning_count,
+                missing_data_count=missing_data_count,
+                has_issues=has_issues,
+                message=message,
+            )
 
     async def start_run(self, run_id: str) -> RunDetail:
         self._refresh_settings()

@@ -13,6 +13,7 @@ from app.models.plan import Plan, PlanStep
 from app.models.storyboard import Storyboard, StoryboardStep
 from app.services.browser import BrowserService, resolve_locator, select_dropdown_option
 from app.services.compiler import StoryboardCompilationError, patch_storyboard_step
+from app.services.recorder import _is_open_toggle_step, _wait_visible_or_retoggle_parent
 from app.services.secrets import SecretVault
 from app.services.telemetry import wait_for_ui_ready
 
@@ -66,6 +67,7 @@ class RepairService:
             initial_url = validate_url_allowed(storyboard.target_url, self._allowed_domains)
             await page.goto(initial_url, wait_until="domcontentloaded")
 
+            prev_sb: StoryboardStep | None = None
             for sb_step in ordered:
                 if sb_step.id == failed_step.id:
                     break
@@ -73,9 +75,10 @@ class RepairService:
                     continue
                 if not sb_step.critical:
                     with contextlib.suppress(Exception):
-                        await _replay_prefix_step(page, sb_step, self._vault, self._allowed_domains)
+                        await _replay_prefix_step(page, sb_step, self._vault, self._allowed_domains, prev_step=prev_sb)
                 else:
-                    await _replay_prefix_step(page, sb_step, self._vault, self._allowed_domains)
+                    await _replay_prefix_step(page, sb_step, self._vault, self._allowed_domains, prev_step=prev_sb)
+                prev_sb = sb_step
 
             repaired_trace = await self._explorer.explore_single_step_on_page(
                 run_id=run_id,
@@ -114,6 +117,8 @@ async def _replay_prefix_step(
     step: StoryboardStep,
     vault: SecretVault,
     allowed_domains: Sequence[str],
+    *,
+    prev_step: StoryboardStep | None = None,
 ) -> None:
     if step.action == "goto":
         url = validate_url_allowed(step.url or step.value or "", allowed_domains)
@@ -130,7 +135,13 @@ async def _replay_prefix_step(
     with contextlib.suppress(Exception):
         await loc.scroll_into_view_if_needed(timeout=1_500)
     if step.action == "click":
-        await loc.click(timeout=min(step.timeout_ms, 5_000))
+        await _wait_visible_or_retoggle_parent(page, loc, timeout_ms=min(step.timeout_ms, 5_000), prev_step=prev_step)
+        already_expanded = False
+        if _is_open_toggle_step(step):
+            with contextlib.suppress(Exception):
+                already_expanded = (await loc.first.get_attribute("aria-expanded")) == "true"
+        if not already_expanded:
+            await loc.click(timeout=min(step.timeout_ms, 5_000))
     elif step.action == "fill":
         raw = step.value or ""
         val = vault.resolve_text(raw) if vault.contains_placeholder(raw) else raw
@@ -139,7 +150,14 @@ async def _replay_prefix_step(
         opt = step.value or ""
         await select_dropdown_option(loc, opt, timeout_ms=step.timeout_ms)
     elif step.action == "press":
-        await loc.press(step.value or "Enter", timeout=step.timeout_ms)
+        press_key = step.value or "Enter"
+        if press_key.lower() in {"escape", "esc"} or any(
+            kw in (step.description or "").lower()
+            for kw in ("close", "dismiss", "picker", "dropdown", "popover")
+        ):
+            await page.keyboard.press(press_key)
+        else:
+            await loc.press(press_key, timeout=step.timeout_ms)
     elif step.action == "wait_for":
         await loc.wait_for(state="visible", timeout=step.timeout_ms)
     elif step.action == "scroll":

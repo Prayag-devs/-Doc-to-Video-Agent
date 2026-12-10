@@ -11,11 +11,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.events import router as events_router
 from app.api.runs import router as runs_router
 from app.api.uploads import router as uploads_router
+from app.api.video_edits import router as video_edits_router
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.db.session import init_db, make_engine_and_sessionmaker
 from app.services.runner import AsyncioRunExecutor
 from app.services.storage import LocalArtifactStorage
+from app.services.video_editor import VideoEditExecutor
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -31,6 +33,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         storage=storage,
         dynamic_env=(settings is None),
     )
+    video_editor = VideoEditExecutor(
+        settings=cfg,
+        session_factory=session_factory,
+        storage=storage,
+        dynamic_env=(settings is None),
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -40,10 +48,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.session_factory = session_factory
         app.state.storage = storage
         app.state.executor = executor
+        app.state.video_editor = video_editor
         await init_db(engine)
+        await video_editor.recover_stale_jobs()
         try:
             yield
         finally:
+            await video_editor.shutdown()
             await executor.shutdown()
             await engine.dispose()
 
@@ -65,10 +76,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.session_factory = session_factory
     application.state.storage = storage
     application.state.executor = executor
+    application.state.video_editor = video_editor
 
     application.include_router(uploads_router)
     application.include_router(runs_router)
     application.include_router(events_router)
+    application.include_router(video_edits_router)
 
     @application.get("/health")
     async def health() -> dict[str, str]:

@@ -275,8 +275,9 @@ class ReplayRecorder:
             total_replay_steps = len(in_memory_script)
             completed_replay_steps = 1 if start_idx == 1 else 0
 
-            for step in in_memory_script[start_idx:]:
+            for idx, step in enumerate(in_memory_script[start_idx:]):
                 await self._check_control()
+                prev_step = in_memory_script[start_idx + idx - 1] if (start_idx + idx) > 0 else None
                 nar_id = sb_to_narration_id.get(step.id) if tracker is not None else None
                 if nar_id is not None and tracker is not None:
                     await _finish_active_narration()
@@ -294,6 +295,7 @@ class ReplayRecorder:
                     normal_pace=normal_pace,
                     total_steps=total_replay_steps,
                     completed_steps=completed_replay_steps,
+                    prev_step=prev_step,
                 )
                 completed_replay_steps += 1
                 if not step_ok:
@@ -382,6 +384,7 @@ class ReplayRecorder:
         total_steps: int,
         completed_steps: int,
         segment_idx: int | None = None,
+        prev_step: StoryboardStep | None = None,
     ) -> bool:
         """Execute a single StoryboardStep under a bounded watchdog timeout and emit progress/error events."""
         typing_overhead_s = (
@@ -402,6 +405,7 @@ class ReplayRecorder:
                         normal_pace=normal_pace,
                         total_steps=total_steps,
                         completed_steps=completed_steps,
+                        prev_step=prev_step,
                     ),
                     timeout=watchdog_s,
                 )
@@ -448,6 +452,7 @@ class ReplayRecorder:
         normal_pace: bool = False,
         total_steps: int | None = None,
         completed_steps: int | None = None,
+        prev_step: StoryboardStep | None = None,
     ) -> None:
         validate_action_policy(
             step.action,
@@ -546,10 +551,15 @@ class ReplayRecorder:
                 await wait_for_ui_ready(page, max_wait_ms=2_500)
                 with contextlib.suppress(Exception):
                     await loc.scroll_into_view_if_needed(timeout=1_500)
-                await loc.wait_for(state="visible", timeout=step.timeout_ms)
+                await _wait_visible_or_retoggle_parent(page, loc, timeout_ms=step.timeout_ms, prev_step=prev_step)
+                already_expanded = False
+                if _is_open_toggle_step(step):
+                    with contextlib.suppress(Exception):
+                        already_expanded = (await loc.first.get_attribute("aria-expanded")) == "true"
                 if normal_pace:
                     await human_move_and_highlight(page, loc, highlight=True, ripple=True, move_pause_ms=240)
-                await loc.click(timeout=step.timeout_ms)
+                if not already_expanded:
+                    await loc.click(timeout=step.timeout_ms)
                 if normal_pace:
                     post_wait_ms = max(950, step.wait_after_ms)
             elif step.action == "fill":
@@ -590,10 +600,24 @@ class ReplayRecorder:
                 if normal_pace:
                     post_wait_ms = max(900, step.wait_after_ms)
             elif step.action == "press":
-                await loc.wait_for(state="visible", timeout=step.timeout_ms)
-                if normal_pace:
-                    await human_move_and_highlight(page, loc, highlight=True, ripple=False, move_pause_ms=160)
-                await loc.press(step.value or "Enter", timeout=step.timeout_ms)
+                press_key = step.value or "Enter"
+                is_dismiss_escape = press_key.lower() in {"escape", "esc"} or any(
+                    kw in (step.description or "").lower()
+                    for kw in ("close", "dismiss", "picker", "dropdown", "popover")
+                )
+                is_nav_key = press_key in {"PageDown", "PageUp", "Home", "End", "ControlOrMeta+Home", "ControlOrMeta+End"}
+                if is_dismiss_escape:
+                    await page.keyboard.press(press_key)
+                else:
+                    try:
+                        await loc.wait_for(state="visible", timeout=min(step.timeout_ms, 2_500 if is_nav_key else step.timeout_ms))
+                        if normal_pace:
+                            await human_move_and_highlight(page, loc, highlight=True, ripple=False, move_pause_ms=160)
+                        await loc.press(press_key, timeout=step.timeout_ms)
+                    except Exception:
+                        if not is_nav_key:
+                            raise
+                        await page.keyboard.press(press_key)
                 if normal_pace:
                     post_wait_ms = max(850, step.wait_after_ms)
             elif step.action == "wait_for":
@@ -766,8 +790,9 @@ class ReplayRecorder:
                         active_narration_id = None
                         active_narration_start = None
 
-                    for step in seg_steps:
+                    for step_idx_seg, step in enumerate(seg_steps):
                         await self._check_control()
+                        prev_seg_step = seg_steps[step_idx_seg - 1] if step_idx_seg > 0 else None
                         nar_id = sb_to_narration_id.get(step.id) if tracker is not None else None
                         if nar_id is not None and tracker is not None:
                             await _finish_seg_narration()
@@ -786,6 +811,7 @@ class ReplayRecorder:
                             total_steps=total_replay_steps,
                             completed_steps=completed_replay_steps,
                             segment_idx=seg_idx,
+                            prev_step=prev_seg_step,
                         )
                         completed_replay_steps += 1
                         if not step_ok and step.critical:
@@ -886,6 +912,34 @@ class ReplayRecorder:
             encoding="utf-8",
         )
         return result
+
+
+def _is_open_toggle_step(step: StoryboardStep) -> bool:
+    desc = f"{step.description} {step.chapter_title or ''}".lower()
+    if any(k in desc for k in ("close", "collapse", "hide", "save", "submit", "cancel")):
+        return False
+    return any(k in desc for k in ("open", "expand", "masters", "operations", "sidebar", "menu"))
+
+
+async def _wait_visible_or_retoggle_parent(
+    page: Page,
+    loc: Any,
+    *,
+    timeout_ms: int,
+    prev_step: StoryboardStep | None,
+) -> None:
+    try:
+        await loc.wait_for(state="visible", timeout=timeout_ms)
+    except Exception:
+        if prev_step is not None and prev_step.action == "click" and prev_step.locator is not None:
+            parent_loc = resolve_locator(page, prev_step.locator)
+            with contextlib.suppress(Exception):
+                if await parent_loc.first.is_visible():
+                    await parent_loc.first.click(timeout=3_000)
+                    await wait_for_ui_ready(page, max_wait_ms=1_500)
+                    await loc.wait_for(state="visible", timeout=min(timeout_ms, 4_000))
+                    return
+        raise
 
 
 def _split_chapter_segments(steps: list[StoryboardStep]) -> list[list[StoryboardStep]]:

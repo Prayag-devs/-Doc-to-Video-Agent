@@ -13,7 +13,14 @@ from fastapi.responses import FileResponse
 from app.api.deps import get_app_settings, get_executor, get_storage
 from app.core.allowlist import PolicyViolationError
 from app.core.config import Settings
-from app.models.plan import Plan, PlanPromptRequest, PlanUpdateRequest
+from app.models.plan import (
+    Plan,
+    PlanPromptRequest,
+    PlanResolveRequest,
+    PlanScanRequest,
+    PlanScanResponse,
+    PlanUpdateRequest,
+)
 from app.models.run import HandoffResumeRequest, RunCreateRequest, RunDetail, RunOptions
 from app.services.doc_parser import UnsupportedDocumentError
 from app.services.narration import list_gemini_voices, synthesize_voice_preview
@@ -133,7 +140,7 @@ async def preview_tts_voice(
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Gemini voice preview failed: {exc}") from exc
+        raise HTTPException(status_code=502, detail=f"Voice preview failed: {exc}") from exc
     return FileResponse(path=wav_path, media_type="audio/wav", filename=wav_path.name)
 
 
@@ -181,6 +188,40 @@ async def prompt_plan(
     """Refine a generated plan from a user prompt or auto-populate test data."""
     try:
         return await executor.prompt_plan(run_id, body)
+    except RunNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RunStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/{run_id}/resolve", response_model=Plan)
+async def resolve_plan(
+    run_id: str,
+    executor: Annotated[RunExecutor, Depends(get_executor)],
+    body: PlanResolveRequest | None = None,
+) -> Plan:
+    """Ask AI to resolve blocking errors or warnings in the plan."""
+    try:
+        return await executor.resolve_plan(run_id, body or PlanResolveRequest())
+    except RunNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RunStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/{run_id}/scan", response_model=PlanScanResponse)
+async def scan_plan(
+    run_id: str,
+    executor: Annotated[RunExecutor, Depends(get_executor)],
+    body: PlanScanRequest | None = None,
+) -> PlanScanResponse:
+    """Re-scan the current plan for blocking errors, missing inputs, and warnings."""
+    try:
+        return await executor.scan_plan(run_id, body)
     except RunNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except RunStateError as exc:

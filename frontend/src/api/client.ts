@@ -1,11 +1,17 @@
 import type {
+  BackgroundMusicTrack,
   NarrationTimestampsPayload,
   Plan,
+  PlanScanResponse,
   PlanStep,
   RunDetail,
   RunOptions,
+  TranscriptSegment,
   TtsVoiceInfo,
   TtsVoicesResponse,
+  VideoEditActivityEntry,
+  VideoEditDetail,
+  VideoEditOptions,
 } from "../types";
 
 export const DEFAULT_TTS_VOICES: TtsVoiceInfo[] = [
@@ -19,19 +25,72 @@ export const DEFAULT_TTS_VOICES: TtsVoiceInfo[] = [
   { name: "Zephyr", gender: "Female", language_codes: ["en-US"] },
 ];
 
+export const OPENAI_TTS_VOICES: TtsVoiceInfo[] = [
+  { name: "marin", gender: "Female · Presentation", language_codes: ["en-US"] },
+  { name: "cedar", gender: "Male · Presentation", language_codes: ["en-US"] },
+  { name: "coral", gender: "Female", language_codes: ["en-US"] },
+  { name: "sage", gender: "Female", language_codes: ["en-US"] },
+  { name: "alloy", gender: "Neutral", language_codes: ["en-US"] },
+  { name: "ash", gender: "Male", language_codes: ["en-US"] },
+  { name: "ballad", gender: "Male", language_codes: ["en-US"] },
+  { name: "echo", gender: "Male", language_codes: ["en-US"] },
+  { name: "fable", gender: "Neutral", language_codes: ["en-US"] },
+  { name: "nova", gender: "Female", language_codes: ["en-US"] },
+  { name: "onyx", gender: "Male", language_codes: ["en-US"] },
+  { name: "shimmer", gender: "Female", language_codes: ["en-US"] },
+  { name: "verse", gender: "Male", language_codes: ["en-US"] },
+];
+
 const BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "";
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${BASE}${url}`, init);
-  if (!res.ok) {
-    let message = `${res.status} ${res.statusText}`;
-    try {
-      const payload = (await res.json()) as { detail?: string };
-      if (payload.detail) message = payload.detail;
-    } catch {
-      // ignore non-json error body
+  let res: Response;
+  try {
+    res = await fetch(`${BASE}${url}`, init);
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    if (/failed to fetch|networkerror|load failed/i.test(raw)) {
+      throw new Error(
+        `Cannot reach backend server (${BASE}). Make sure uvicorn is running and restart it if you pulled backend updates.`
+      );
     }
-    throw new Error(message);
+    throw new Error(`Network request failed for ${url}: ${raw}`);
+  }
+  if (!res.ok) {
+    const statusLabel = `${res.status}${res.statusText ? ` ${res.statusText}` : ""}`;
+    let detailMsg = "";
+    try {
+      const rawText = await res.text();
+      if (rawText) {
+        try {
+          const payload = JSON.parse(rawText) as {
+            detail?: string | Array<{ loc?: unknown[]; msg?: string }>;
+            message?: string;
+            error?: string;
+          };
+          if (typeof payload.detail === "string" && payload.detail.trim()) {
+            detailMsg = payload.detail.trim();
+          } else if (Array.isArray(payload.detail)) {
+            detailMsg = payload.detail
+              .map((item) => {
+                const loc = Array.isArray(item.loc) ? item.loc.slice(1).join(".") : "";
+                return loc ? `${loc}: ${item.msg ?? "invalid"}` : String(item.msg ?? "invalid");
+              })
+              .filter(Boolean)
+              .join("; ");
+          } else if (typeof payload.message === "string" && payload.message.trim()) {
+            detailMsg = payload.message.trim();
+          } else if (typeof payload.error === "string" && payload.error.trim()) {
+            detailMsg = payload.error.trim();
+          }
+        } catch {
+          detailMsg = rawText.trim().slice(0, 300);
+        }
+      }
+    } catch {
+      // ignore unreadable response stream
+    }
+    throw new Error(detailMsg ? `${detailMsg} (HTTP ${statusLabel})` : `Request failed: HTTP ${statusLabel}`);
   }
   return (await res.json()) as T;
 }
@@ -103,6 +162,42 @@ export async function promptPlan(
     body: JSON.stringify({
       prompt,
       use_agent_test_data: useAgentTestData,
+    }),
+  });
+}
+
+export async function resolvePlanWithAi(
+  runId: string,
+  opts?: {
+    stepId?: string | null;
+    issueMessage?: string | null;
+    prompt?: string;
+    includeWarnings?: boolean;
+  }
+): Promise<Plan> {
+  return requestJson<Plan>(`/runs/${encodeURIComponent(runId)}/resolve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      step_id: opts?.stepId ?? null,
+      issue_message: opts?.issueMessage ?? null,
+      prompt: opts?.prompt ?? "",
+      include_warnings: opts?.includeWarnings ?? true,
+    }),
+  });
+}
+
+export async function scanPlan(
+  runId: string,
+  steps?: PlanStep[],
+  notes?: string | null
+): Promise<PlanScanResponse> {
+  return requestJson<PlanScanResponse>(`/runs/${encodeURIComponent(runId)}/scan`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      steps: steps ?? null,
+      notes: notes ?? null,
     }),
   });
 }
@@ -238,4 +333,233 @@ export async function playVoicePreview(
   } catch (err) {
     onError?.(err instanceof Error ? err.message : "Failed to play voice preview");
   }
+}
+
+export async function uploadVideoForEdit(params: {
+  videoFile: File;
+  options?: Partial<VideoEditOptions>;
+  autoPolish?: boolean;
+  scriptText?: string;
+}): Promise<VideoEditDetail> {
+  const form = new FormData();
+  form.set("video", params.videoFile);
+  if (params.options) {
+    form.set("options", JSON.stringify(params.options));
+  }
+  form.set("auto_polish", String(params.autoPolish ?? true));
+  if (params.scriptText?.trim()) {
+    form.set("script_text", params.scriptText.trim());
+  }
+  return requestJson<VideoEditDetail>("/video-edits", { method: "POST", body: form });
+}
+
+export async function listVideoEdits(): Promise<VideoEditDetail[]> {
+  return requestJson<VideoEditDetail[]>("/video-edits");
+}
+
+export async function getVideoEdit(editId: string): Promise<VideoEditDetail> {
+  return requestJson<VideoEditDetail>(`/video-edits/${encodeURIComponent(editId)}`);
+}
+
+export async function saveVideoEditSegments(
+  editId: string,
+  segments: TranscriptSegment[],
+  options?: VideoEditOptions
+): Promise<VideoEditDetail> {
+  return requestJson<VideoEditDetail>(`/video-edits/${encodeURIComponent(editId)}/segments`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ segments, options: options ?? null }),
+  });
+}
+
+export async function polishVideoEdit(
+  editId: string,
+  params: { polishPrompt?: string | null; targetLanguage?: string; useRaw?: boolean }
+): Promise<VideoEditDetail> {
+  return requestJson<VideoEditDetail>(`/video-edits/${encodeURIComponent(editId)}/polish`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      polish_prompt: params.polishPrompt ?? null,
+      target_language: params.targetLanguage ?? "en",
+      use_raw: Boolean(params.useRaw),
+    }),
+  });
+}
+
+export async function renderVideoEdit(
+  editId: string,
+  options?: VideoEditOptions
+): Promise<VideoEditDetail> {
+  return requestJson<VideoEditDetail>(`/video-edits/${encodeURIComponent(editId)}/render`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ options: options ?? null }),
+  });
+}
+
+export async function retryVideoEdit(
+  editId: string,
+  options?: VideoEditOptions
+): Promise<VideoEditDetail> {
+  return requestJson<VideoEditDetail>(`/video-edits/${encodeURIComponent(editId)}/retry`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ options: options ?? null }),
+  });
+}
+
+export async function fetchMusicCatalog(): Promise<BackgroundMusicTrack[]> {
+  return requestJson<BackgroundMusicTrack[]>("/video-edits/music");
+}
+
+export async function proposeAiVideoEdit(
+  editId: string,
+  params: {
+    prompt: string;
+    playheadMs?: number | null;
+    selectedSegmentIds?: string[];
+    selectedIssueId?: string | null;
+    mode?: "general" | "fill_gap" | "continuity";
+  }
+): Promise<VideoEditDetail> {
+  return requestJson<VideoEditDetail>(`/video-edits/${encodeURIComponent(editId)}/ai-edit`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      prompt: params.prompt,
+      playhead_ms: params.playheadMs ?? null,
+      selected_segment_ids: params.selectedSegmentIds ?? [],
+      selected_issue_id: params.selectedIssueId ?? null,
+      mode: params.mode ?? "general",
+    }),
+  });
+}
+
+export async function resolveAiProposal(
+  editId: string,
+  proposalId: string,
+  params: {
+    decision: "approve" | "reject";
+    editedSegments?: TranscriptSegment[];
+  }
+): Promise<VideoEditDetail> {
+  return requestJson<VideoEditDetail>(
+    `/video-edits/${encodeURIComponent(editId)}/proposals/${encodeURIComponent(proposalId)}/resolve`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        decision: params.decision,
+        edited_segments: params.editedSegments ?? null,
+      }),
+    }
+  );
+}
+
+export function subscribeVideoEditEvents(
+  editId: string,
+  onActivity: (entry: VideoEditActivityEntry) => void,
+  onDone?: () => void
+): () => void {
+  if (typeof EventSource === "undefined") {
+    return () => {};
+  }
+  const source = new EventSource(`${BASE}/video-edits/${encodeURIComponent(editId)}/events`);
+  source.addEventListener("activity", (ev) => {
+    try {
+      const parsed = JSON.parse((ev as MessageEvent).data) as VideoEditActivityEntry;
+      onActivity(parsed);
+    } catch {
+      // ignore malformed event payload
+    }
+  });
+  source.addEventListener("done", () => {
+    onDone?.();
+    source.close();
+  });
+  return () => {
+    source.close();
+  };
+}
+
+export async function selectAiBackgroundAudio(
+  editId: string,
+  params: { commercialUse?: boolean; preferenceNote?: string | null }
+): Promise<VideoEditDetail> {
+  return requestJson<VideoEditDetail>(`/video-edits/${encodeURIComponent(editId)}/select-audio`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      commercial_use: Boolean(params.commercialUse),
+      preference_note: params.preferenceNote ?? null,
+    }),
+  });
+}
+
+export async function fillGapsWithAi(
+  editId: string,
+  params?: {
+    issueIds?: string[];
+    maxGaps?: number;
+    customInstruction?: string | null;
+    regenerateProposalId?: string | null;
+  }
+): Promise<VideoEditDetail> {
+  return requestJson<VideoEditDetail>(`/video-edits/${encodeURIComponent(editId)}/fill-gaps`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      issue_ids: params?.issueIds ?? [],
+      max_gaps: params?.maxGaps ?? 3,
+      custom_instruction: params?.customInstruction ?? null,
+      regenerate_proposal_id: params?.regenerateProposalId ?? null,
+    }),
+  });
+}
+
+export async function resolveComparisonAnomaly(
+  editId: string,
+  anomalyId: string,
+  decision: "approve" | "dismiss"
+): Promise<VideoEditDetail> {
+  return requestJson<VideoEditDetail>(
+    `/video-edits/${encodeURIComponent(editId)}/anomalies/${encodeURIComponent(anomalyId)}/resolve`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision }),
+    }
+  );
+}
+
+export async function validateVideoEditComparison(editId: string): Promise<VideoEditDetail> {
+  return requestJson<VideoEditDetail>(`/video-edits/${encodeURIComponent(editId)}/validate`, {
+    method: "POST",
+  });
+}
+
+export interface TimestampedAudioSegmentInput {
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+
+export async function createAudioFromTimestamps(payload: {
+  title?: string;
+  segments?: TimestampedAudioSegmentInput[];
+  script_text?: string | null;
+  options: VideoEditOptions;
+}): Promise<VideoEditDetail> {
+  return requestJson<VideoEditDetail>("/video-edits/audio-from-script", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      title: payload.title?.trim() || "timestamped_audio",
+      segments: payload.segments ?? [],
+      script_text: payload.script_text ?? null,
+      options: payload.options,
+    }),
+  });
 }

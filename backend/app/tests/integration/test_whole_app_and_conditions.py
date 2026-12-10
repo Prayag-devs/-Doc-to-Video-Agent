@@ -653,3 +653,394 @@ async def test_supervisor_resolve_with_ai_on_handoff(tmp_path: Path) -> None:
             e.event == "plan.adapted" and e.data.get("reason") == "Resolved via AI handoff"
             for e in events
         )
+
+
+@pytest.mark.asyncio
+async def test_replay_recorder_recovers_collapsed_sidebar_accordion_without_retake(tmp_path: Path) -> None:
+    html = """
+    <html><body>
+      <nav>
+        <button id="masters-btn" aria-expanded="true" onclick="
+          const m = document.getElementById('sub');
+          const next = this.getAttribute('aria-expanded') !== 'true';
+          this.setAttribute('aria-expanded', next ? 'true' : 'false');
+          m.style.display = next ? 'block' : 'none';
+        ">Masters</button>
+        <div id="sub" style="display:block;">
+          <a id="cust-link" href="#customers" onclick="document.getElementById('status').textContent='Customers Loaded';">Customers</a>
+        </div>
+      </nav>
+      <div id="status">Idle</div>
+    </body></html>
+    """
+    from app.models.storyboard import Storyboard
+    from app.services.recorder import ReplayRecorder
+
+    sb = Storyboard(
+        run_id="run-accordion",
+        target_url="http://127.0.0.1/app",
+        steps=[
+            StoryboardStep(
+                id="sb-1",
+                order=1,
+                action="click",
+                description="Open Masters",
+                locator=StructuredLocator(strategy="locator", value="#masters-btn"),
+                critical=True,
+                confirmed=True,
+            ),
+            StoryboardStep(
+                id="sb-2",
+                order=2,
+                action="click",
+                description="Open Customers",
+                locator=StructuredLocator(strategy="locator", value="#cust-link"),
+                critical=True,
+                confirmed=True,
+            ),
+        ],
+    )
+    async with BrowserService(headless=True) as browser_svc:
+        # Patch page.goto handler via route inside context: easier with local http test helper!
+        ctx = await browser_svc.new_context()
+        try:
+            page = await ctx.new_page()
+            await page.route("http://127.0.0.1/app*", lambda r: r.fulfill(status=200, content_type="text/html", body=html))
+            await page.goto("http://127.0.0.1/app")
+            # Scenario A: aria-expanded="true" -> does NOT accidentally toggle closed before sb-2!
+            recorder = ReplayRecorder(
+                browser=browser_svc,
+                vault=SecretVault(),
+                allowed_domains=["127.0.0.1"],
+            )
+            # Test _execute_step directly on live page both when open & when collapsed right before sb-2
+            outcomes: list[Any] = []
+            await recorder._execute_step("run-acc", page, sb.steps[0], tmp_path, outcomes)
+            assert await page.locator("#cust-link").is_visible()
+            # Manually collapse menu before sb-2 -> prev_step retoggle recovers without timeout!
+            await page.locator("#masters-btn").click()
+            assert not await page.locator("#cust-link").is_visible()
+            await recorder._execute_step(
+                "run-acc", page, sb.steps[1], tmp_path, outcomes, prev_step=sb.steps[0]
+            )
+            assert await page.locator("#status").inner_text() == "Customers Loaded"
+        finally:
+            await ctx.close()
+
+
+@pytest.mark.asyncio
+async def test_modal_ref_normalization_and_validation_loop_recovery_and_replay_escape(tmp_path: Path) -> None:
+    from app.services.browser import normalize_ref_to_locator, resolve_locator
+
+    html = """
+    <html><body>
+      <div>
+        <input id="bg-search" placeholder="Search..." />
+        <div id="table-area"></div>
+      </div>
+      <div role="dialog" aria-modal="true" aria-label="Add Customer">
+        <div>
+          <div>Customer Name *</div>
+          <input type="text" required />
+        </div>
+        <div>
+          <div>Contact Person *</div>
+          <input type="text" required />
+        </div>
+        <div id="form-err" role="alert" style="display:none;color:rgb(220,38,38);"></div>
+        <button id="save-cust" type="button" onclick="
+          const inputs = [...document.querySelectorAll('[role=dialog] input')];
+          const cn = inputs[0].value.trim();
+          const cp = inputs[1].value.trim();
+          const err = document.getElementById('form-err');
+          if (!cn || !cp) {
+            err.style.display = 'block';
+            err.textContent = (!cn ? 'Customer name is required' : '') + ' | ' + (!cp ? 'Contact person is required' : '');
+            return;
+          }
+          document.querySelector('[role=dialog]').style.display = 'none';
+          document.getElementById('table-area').innerHTML = '<table><tr><td>' + cn + '</td><td>DNK-001</td></tr></table>';
+        ">Save Customer</button>
+      </div>
+    </body></html>
+    """
+    async with BrowserService(headless=True) as browser_svc:
+        ctx = await browser_svc.new_context()
+        try:
+            page = await ctx.new_page()
+            await page.route("http://127.0.0.1/cust*", lambda r: r.fulfill(status=200, content_type="text/html", body=html))
+            await page.goto("http://127.0.0.1/cust")
+            _, nodes = await browser_svc.get_aria_snapshot(page)
+            modal_box_refs = [n.ref for n in nodes if n.ref and n.role == "textbox"]
+            assert len(modal_box_refs) >= 3
+            # Even when targeting unnamed inputs inside dialog (no id/aria-label), normalize_ref_to_locator must NOT bind to #bg-search!
+            for ref in modal_box_refs:
+                loc_obj = await normalize_ref_to_locator(page, ref)
+                ref_el = await page.get_by_ref(ref).first.element_handle()
+                resolved_el = await resolve_locator(page, loc_obj).first.element_handle()
+                assert ref_el is not None and resolved_el is not None
+                same = await page.evaluate("([a, b]) => a === b", [ref_el, resolved_el])
+                assert same is True
+
+            # Verify Replay Escape close-picker succeeds cleanly even if popover button ref vanished
+            recorder = ReplayRecorder(browser=browser_svc, vault=SecretVault(), allowed_domains=["127.0.0.1"])
+            outcomes: list[Any] = []
+            escape_step = StoryboardStep(
+                id="sb-esc",
+                order=1,
+                action="press",
+                value="Escape",
+                description="Close the supplier picker",
+                locator=StructuredLocator(strategy="get_by_role", value="button", name="Vanished Picker Option"),
+                timeout_ms=2000,
+                critical=True,
+                confirmed=True,
+            )
+            await recorder._execute_step("run-esc", page, escape_step, tmp_path, outcomes)
+            assert outcomes[0].success is True
+        finally:
+            await ctx.close()
+
+    # Verify Supervisor breaks a Save-validation loop in 1 replan instead of repeating Save 9x
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _ModalHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    class _LoopingSavePlanner(StubPlanner):
+        replan_calls = 0
+
+        async def replan_from_state(self, **kwargs: Any) -> list[PlanStep]:
+            self.replan_calls += 1
+            return [kwargs["failed_step"], *kwargs.get("remaining_steps", [])]
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _ModalHandler)
+    port = srv.server_port
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        modal_plan = Plan(
+            id="plan-save-loop",
+            target_url=f"http://127.0.0.1:{port}/cust",
+            steps=[
+                PlanStep(
+                    id="step-save",
+                    order=1,
+                    title="Save Customer",
+                    intent="Click Save Customer inside Add Customer modal",
+                    target_description="Save Customer",
+                    action_hint="click",
+                    expected_outcome="Add Customer dialog closes",
+                    critical=True,
+                    confirmed=True,
+                ),
+            ],
+        )
+        planner_loop = _LoopingSavePlanner()
+        async with BrowserService(headless=True) as browser_svc:
+            sup = Supervisor(
+                browser=browser_svc,
+                decision_client=StubDecisionClient(),
+                vault=SecretVault(),
+                thresholds=Thresholds(),
+                allowed_domains=["127.0.0.1"],
+                budgets=Budgets(max_replans=4, max_attempts_per_step=2),
+                fps=30,
+                capture_screenshots=False,
+                normal_speed=False,
+                planner=planner_loop,
+                adaptive_replan=True,
+            )
+            outcome = await sup.execute(
+                run_id="run-save-loop",
+                plan=modal_plan,
+                artifact_dir=tmp_path / "loop_out",
+            )
+        assert outcome.status == RunStatus.COMPLETED
+        assert planner_loop.replan_calls == 1
+        assert outcome.trace is not None
+        assert any(s.action == "fill" for s in outcome.trace.steps)
+        assert outcome.trace.steps[-1].action == "click"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_modal_dropdown_ignores_occluded_sidebar_and_preloaded_value(tmp_path: Path) -> None:
+    """Modal combobox selection ignores backdrop-occluded sidebar items and preserves matching preloaded values."""
+    from app.services.browser import _mark_floating_popover_items, select_dropdown_option
+
+    html = """
+    <html><body style="margin:0;height:900px">
+      <div data-sidebar="sidebar" style="position:fixed;left:0;top:0;width:220px;height:900px;z-index:10">
+        <ul data-sidebar="menu">
+          <li data-sidebar="menu-item"><button type="button" onclick="window.__sidebarClicked = true">Supplier Mappings</button></li>
+          <li data-sidebar="menu-item"><button type="button" onclick="window.__sidebarClicked = true">Customers</button></li>
+        </ul>
+      </div>
+      <div class="fixed inset-0" style="position:fixed;inset:0;z-index:40;background:rgba(0,0,0,0.8)"></div>
+      <div role="dialog" aria-modal="true" style="position:fixed;left:280px;top:80px;width:460px;height:420px;z-index:50;background:#fff;padding:20px">
+        <label for="own-dd">Customer / Supplier</label>
+        <button id="own-dd" role="combobox" aria-expanded="false" onclick="this.setAttribute('aria-expanded','true')">Supplier</button>
+      </div>
+    </body></html>
+    """
+    async with BrowserService(headless=True) as browser_svc:
+        ctx = await browser_svc.new_context()
+        try:
+            page = await ctx.new_page()
+            await page.route("http://127.0.0.1/tool*", lambda r: r.fulfill(status=200, content_type="text/html", body=html))
+            await page.goto("http://127.0.0.1/tool")
+            await _mark_floating_popover_items(page)
+            assert await page.locator("[data-sidebar='menu-item'][data-d2v-dd-item]").count() == 0
+            selected = await select_dropdown_option(page.locator("#own-dd"), "Supplier")
+            assert selected == "Supplier"
+            assert await page.evaluate("() => Boolean(window.__sidebarClicked)") is False
+        finally:
+            await ctx.close()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_breaks_ten_digit_phone_validation_loop_and_open_picker(tmp_path: Path) -> None:
+    """Supervisor + Explorer open-picker, non-editable End scroll reveal, and 10-digit non-empty validation recovery."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    html = """
+    <html><body style="font-family:sans-serif">
+      <div role="dialog" aria-modal="true" style="max-height:140px;overflow-y:auto;padding:12px;border:1px solid #ccc">
+        <label for="sup-btn">Suppliers</label>
+        <button id="sup-btn" type="button" aria-expanded="false" onclick="
+          const open = this.getAttribute('aria-expanded') === 'true';
+          this.setAttribute('aria-expanded', open ? 'false' : 'true');
+          document.getElementById('sup-pop').style.display = open ? 'none' : 'block';
+        ">Select suppliers...</button>
+        <div id="sup-pop" role="listbox" style="display:none;padding:6px;border:1px solid #999">
+          <input placeholder="Search..." />
+          <div role="option" onclick="window.__supPicked = true">Acme Tooling</div>
+        </div>
+        <div style="height:180px"></div>
+        <label for="cn-num">Contact Number *</label>
+        <input id="cn-num" name="contact_number" value="+31 320 267 050" />
+        <div id="val-err" role="alert" style="display:none;color:red"></div>
+        <button id="save-btn" type="button" onclick="
+          const v = (document.getElementById('cn-num').value || '').trim();
+          const err = document.getElementById('val-err');
+          if (!/^\\d{10}$/.test(v)) {
+            err.style.display = 'block';
+            err.textContent = 'Contact number must be exactly 10 digits';
+            return;
+          }
+          document.querySelector('[role=dialog]').style.display = 'none';
+          document.getElementById('done').textContent = 'Saved ' + v;
+        ">Save</button>
+      </div>
+      <div id="done"></div>
+    </body></html>
+    """
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    class _BadRepeatPlanner(StubPlanner):
+        replan_calls = 0
+
+        async def replan_from_state(self, **kwargs: Any) -> list[PlanStep]:
+            self.replan_calls += 1
+            return [kwargs["failed_step"], *kwargs.get("remaining_steps", [])]
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_port
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        plan = Plan(
+            id="plan-picker-scroll-10d",
+            target_url=f"http://127.0.0.1:{port}/cust",
+            steps=[
+                PlanStep(
+                    id="step-open-picker",
+                    order=1,
+                    title="Open the supplier picker",
+                    intent="Click Select suppliers combobox",
+                    target_description="Select suppliers...",
+                    action_hint="click",
+                    expected_outcome="The supplier picker opens with a Search... field.",
+                    critical=True,
+                    confirmed=True,
+                ),
+                PlanStep(
+                    id="step-reveal-save",
+                    order=2,
+                    title="Reveal Save",
+                    intent="Scroll modal to bottom to reveal Save",
+                    target_description="Add Customer dialog's internal scroll container, not an editable input",
+                    action_hint="press",
+                    input_value="End",
+                    expected_outcome="Save is visible in the dialog.",
+                    critical=True,
+                    confirmed=True,
+                ),
+                PlanStep(
+                    id="step-save",
+                    order=3,
+                    title="Save Customer",
+                    intent="Click Save inside dialog",
+                    target_description="Save",
+                    action_hint="click",
+                    expected_outcome="Dialog closes",
+                    critical=True,
+                    confirmed=True,
+                ),
+            ],
+        )
+        planner = _BadRepeatPlanner()
+        async with BrowserService(headless=True) as browser_svc:
+            sup = Supervisor(
+                browser=browser_svc,
+                decision_client=StubDecisionClient(),
+                vault=SecretVault(),
+                thresholds=Thresholds(),
+                allowed_domains=["127.0.0.1"],
+                budgets=Budgets(max_replans=4, max_attempts_per_step=2),
+                fps=30,
+                capture_screenshots=False,
+                normal_speed=False,
+                planner=planner,
+                adaptive_replan=True,
+            )
+            outcome = await sup.execute(
+                run_id="run-picker-scroll-10d",
+                plan=plan,
+                artifact_dir=tmp_path / "out_10d",
+            )
+        assert outcome.status == RunStatus.COMPLETED, f"error={outcome.error} replans={planner.replan_calls}"
+        assert planner.replan_calls == 1
+        assert outcome.trace is not None
+        phone_fills = [s for s in outcome.trace.steps if s.action == "fill"]
+        assert phone_fills and phone_fills[-1].input_value is not None
+        assert phone_fills[-1].input_value.isdigit() and len(phone_fills[-1].input_value) == 10
+    finally:
+        srv.shutdown()
+        srv.server_close()
+

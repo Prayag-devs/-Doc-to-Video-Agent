@@ -803,3 +803,426 @@ async def test_replan_from_state_filters_assert_steps_and_avoids_verify_loops() 
 
     assert [s.id for s in adapted] == ["step-23"]
 
+
+@pytest.mark.asyncio
+async def test_no_hardcoded_static_test_data_and_openai_handles_autofill() -> None:
+    from datetime import UTC, datetime
+
+    from app.agents.planner import _generate_test_value_for_step, scan_plan_issues
+    from app.models.plan import Plan, PlanStep
+
+    forbidden_literals = {
+        "Standard",
+        "Germany",
+        "Active",
+        "Default",
+        "test.user@example.com",
+        "+1-555-0142",
+        "Alex Morgan",
+        "Test Supplier Ltd",
+        "Test Auto Corp",
+        "TEST-001",
+        "2026-12-07",
+        "Sample entry",
+    }
+
+    select_step = PlanStep(
+        id="s-sel",
+        order=1,
+        title="Select Country",
+        intent="Choose country from dropdown",
+        target_description="Country",
+        action_hint="select",
+        expected_outcome="Country chosen",
+    )
+    assert _generate_test_value_for_step(select_step, "https://acme-app.example.org") == "random"
+
+    field_steps = [
+        PlanStep(
+            id=f"s-{i}",
+            order=i + 1,
+            title=title,
+            intent=title,
+            target_description=target,
+            action_hint="fill",
+            expected_outcome=f"{target} filled",
+        )
+        for i, (title, target) in enumerate(
+            [
+                ("Enter Email", "Contact Email"),
+                ("Enter Phone", "Mobile Number"),
+                ("Enter Contact", "Contact Person"),
+                ("Enter Supplier", "Supplier Name"),
+                ("Enter Customer", "Customer Name"),
+                ("Enter Tool Code", "Tool SKU"),
+                ("Enter Date", "Start Date"),
+                ("Enter Price", "Unit Price"),
+            ]
+        )
+    ]
+    generated = [_generate_test_value_for_step(s, "https://portal.optimo-demo.org") for s in field_steps]
+    for val in generated:
+        assert val not in forbidden_literals
+        assert val.strip() != ""
+    assert generated[0].endswith("@portal.optimo-demo.org")
+    assert generated[6] == datetime.now(UTC).date().isoformat()
+    assert generated[7].isdigit()
+
+    # OpenAIPlanner uses the LLM even when use_agent_test_data=True with empty prompt
+    llm_calls = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal llm_calls
+        llm_calls += 1
+        del request
+        payload = {
+            "doc_title": "Customer Form",
+            "requires_auth": False,
+            "steps": [
+                {
+                    "id": "step-1",
+                    "order": 1,
+                    "title": "Select Country",
+                    "intent": "Choose country",
+                    "target_description": "Country dropdown",
+                    "action_hint": "select",
+                    "input_value": "random",
+                    "expected_outcome": "Country selected",
+                    "critical": True,
+                    "confirmed": True,
+                },
+                {
+                    "id": "step-2",
+                    "order": 2,
+                    "title": "Enter Company",
+                    "intent": "Fill company",
+                    "target_description": "Company Name",
+                    "action_hint": "fill",
+                    "input_value": "Vertex Precision Industries",
+                    "expected_outcome": "Company entered",
+                    "critical": True,
+                    "confirmed": True,
+                },
+            ],
+            "ambiguities": [],
+            "notes": "AI-generated contextual values",
+        }
+        return httpx2.Response(
+            200,
+            json={
+                "id": "resp_ai_td",
+                "object": "response",
+                "status": "completed",
+                "output": [
+                    {
+                        "id": "msg_ai_td",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": json.dumps(payload), "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            },
+        )
+
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    resp_client = OpenAIResponsesClient(api_key="sk-test-key", http_client=http_client)
+    planner = OpenAIPlanner(resp_client)
+    raw_plan = Plan(
+        id="plan-llm-td",
+        target_url="https://portal.optimo-demo.org/customers",
+        steps=[select_step, field_steps[4].model_copy(update={"id": "step-2", "order": 2})],
+    )
+    try:
+        updated = await planner.refine_plan_with_prompt(
+            plan=raw_plan,
+            prompt="",
+            use_agent_test_data=True,
+            test_environment=True,
+        )
+    finally:
+        await resp_client.aclose()
+
+    assert llm_calls == 1
+    assert updated.steps[0].input_value == "random"
+    assert updated.steps[1].input_value == "Vertex Precision Industries"
+
+    # Resolve + rescan lifecycle clears fixable errors and keeps unconfirmed destructive blockers
+    dirty_plan = Plan(
+        id="plan-dirty",
+        target_url="https://portal.optimo-demo.org",
+        steps=[
+            PlanStep(
+                id="step-1",
+                order=1,
+                title="Open Customers",
+                intent="Click Customers link",
+                target_description="Customers",
+                action_hint="goto",
+                expected_outcome="Customers page",
+            ),
+            PlanStep(
+                id="step-2",
+                order=2,
+                title="Enter Customer Email",
+                intent="Fill email",
+                target_description="button",
+                action_hint="fill",
+                expected_outcome="Email filled",
+            ),
+            PlanStep(
+                id="step-3",
+                order=3,
+                title="Delete Old Record",
+                intent="Delete record",
+                target_description="Delete",
+                action_hint="click",
+                expected_outcome="Deleted",
+                confirmed=False,
+            ),
+        ],
+    )
+    scanned_before = scan_plan_issues(dirty_plan, fresh_scan=True)
+    assert len(scanned_before.ambiguities) >= 3
+
+    stub = StubPlanner()
+    resolved = await stub.resolve_plan_issues(plan=scanned_before, test_environment=True)
+    rescanned = await stub.scan_plan(plan=resolved, test_environment=True)
+    assert rescanned.steps[0].action_hint == "click"
+    assert rescanned.steps[1].input_value not in {None, ""}
+    assert rescanned.steps[1].target_description != "button"
+    # Unconfirmed destructive step still triggers blocking warning on rescan
+    assert any(a.kind == "irreversible" and a.severity == "blocking" for a in rescanned.ambiguities)
+    # Confirming the destructive step makes rescan report zero warnings
+    confirmed_plan = rescanned.model_copy(
+        update={"steps": [s.model_copy(update={"confirmed": True}) for s in rescanned.steps]}
+    )
+    clean_scan = await stub.scan_plan(plan=confirmed_plan, test_environment=True)
+    assert clean_scan.ambiguities == []
+    assert clean_scan.missing_data_step_ids == []
+
+
+@pytest.mark.asyncio
+async def test_hierarchical_plan_keeps_late_doc_content_and_replan_keeps_more_than_four_steps() -> None:
+    sent_bodies: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        sent_bodies.append(json.dumps(body))
+        if "chapters" in json.dumps(body.get("text", {})):
+            payload: dict[str, Any] = {
+                "doc_title": "Full App Guide",
+                "requires_auth": False,
+                "chapters": [
+                    {
+                        "chapter_id": "c1",
+                        "chapter_title": "Late Customer Form",
+                        "goal": "Fill Customer and Save",
+                        "source_excerpt": "Short outline summary",
+                    }
+                ],
+                "notes": None,
+            }
+        else:
+            payload = {
+                "doc_title": "Chapter Recovery",
+                "requires_auth": False,
+                "steps": [
+                    {
+                        "id": f"r-{i}",
+                        "order": i,
+                        "title": title,
+                        "intent": title,
+                        "target_description": title,
+                        "action_hint": "click" if i == 6 else "fill",
+                        "input_value": None if i == 6 else f"val-{i}",
+                        "expected_outcome": f"{title} done",
+                        "critical": True,
+                        "confirmed": True,
+                    }
+                    for i, title in enumerate(
+                        [
+                            "Enter Customer Name",
+                            "Enter Location",
+                            "Enter Contact Person",
+                            "Enter Contact Number",
+                            "Enter Email",
+                            "Save Customer",
+                        ],
+                        start=1,
+                    )
+                ],
+                "ambiguities": [],
+                "notes": None,
+            }
+        return httpx2.Response(
+            200,
+            json={
+                "id": "resp_h2",
+                "object": "response",
+                "status": "completed",
+                "output": [
+                    {
+                        "id": "msg_h2",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": json.dumps(payload), "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 20, "output_tokens": 10, "total_tokens": 30},
+            },
+        )
+
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    resp_client = OpenAIResponsesClient(api_key="sk-test-key", http_client=http_client)
+    planner = OpenAIPlanner(
+        resp_client,
+        default_model="gpt-6.2-sol",
+        basic_fallback_model="gpt-6-luna",
+        complex_model="gpt-6.2-sol",
+    )
+    doc_text = (
+        "# App Guide\n## Intro\n1. Open App\n"
+        + ("Filler detail line for testing chunk length.\n" * 350)
+        + "\n## Late Customer Form\n- Type UniqueLateFieldMarker into Contact Person\n- Click Save Customer\n"
+    )
+    assert len(doc_text) > 15000
+    doc = parse_document(doc_text.encode("utf-8"), "large.md")
+    try:
+        built = await planner.build_plan(doc, target_url="https://example.org")
+        assert "UniqueLateFieldMarker" in sent_bodies[0]
+        assert "UniqueLateFieldMarker" in sent_bodies[1]
+        assert len(built.steps) == 6
+        assert built.steps[-1].title == "Save Customer"
+
+        adapted = await planner.replan_from_state(
+            plan=built,
+            failed_step=built.steps[-1],
+            current_url="https://example.org/customers",
+            aria_snapshot='- dialog "Add Customer":\n  - textbox "Customer Name"\n  - button "Save Customer"',
+            error_reason="Validation: Customer name is required | Contact person is required",
+            remaining_steps=[
+                PlanStep(
+                    id="step-search",
+                    order=7,
+                    title="Find Saved Customer",
+                    intent="Search customer",
+                    target_description="Search",
+                    action_hint="fill",
+                    input_value="Acme",
+                    expected_outcome="Found",
+                )
+            ],
+        )
+        # All 6 recovery steps (5 fills + Save Customer) are preserved without [:4] chopping Save off!
+        assert any(s.title == "Save Customer" for s in adapted[:-1])
+        assert adapted[-1].id == "step-search"
+    finally:
+        await resp_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_resolve_plan_issues_preserves_all_steps_when_llm_returns_single_step() -> None:
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        # Simulate LLM returning ONLY the single focused step-10 instead of all 10 steps
+        payload = {
+            "doc_title": "Optimo360 Workflow",
+            "requires_auth": True,
+            "steps": [
+                {
+                    "id": "step-10",
+                    "order": 1,
+                    "title": "Save New Customer",
+                    "intent": "Click Save button cleanly",
+                    "target_description": "Save",
+                    "action_hint": "click",
+                    "input_value": None,
+                    "expected_outcome": "Modal closes",
+                    "critical": True,
+                    "confirmed": True,
+                }
+            ],
+            "ambiguities": [],
+            "notes": "Replaced only step-10",
+        }
+        return httpx2.Response(
+            200,
+            json={
+                "id": "resp_single_slice",
+                "object": "response",
+                "status": "completed",
+                "output": [
+                    {
+                        "id": "msg_single_slice",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": json.dumps(payload), "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            },
+        )
+
+    from app.models.plan import Plan, PlanStep
+
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    resp_client = OpenAIResponsesClient(api_key="sk-test-key", http_client=http_client)
+    planner = OpenAIPlanner(resp_client)
+
+    steps = [
+        PlanStep(
+            id=f"step-{i}",
+            order=i,
+            title=f"Step {i}" if i != 1 else "Open Login",
+            intent=f"Intent {i}",
+            target_description=f"Target {i}",
+            action_hint="goto" if i == 1 else "click",
+            input_value="https://example.org/login" if i == 1 else None,
+            expected_outcome=f"Done {i}",
+            confirmed=i != 10,
+        )
+        for i in range(1, 13)
+    ]
+    full_plan = Plan(
+        id="plan-full-12",
+        target_url="https://example.org/login",
+        requires_auth=True,
+        steps=steps,
+        ambiguities=[
+            AmbiguityFlag(
+                step_id="step-10",
+                severity="blocking",
+                kind="general",
+                message="Confirm Save step",
+            )
+        ],
+    )
+    try:
+        fixed_focused = await planner.resolve_plan_issues(
+            plan=full_plan,
+            step_id="step-10",
+            issue_message="Confirm Save step",
+            test_environment=True,
+        )
+        # All 12 steps preserved (login step-1 through step-12), only step-10 patched!
+        assert len(fixed_focused.steps) == 12
+        assert fixed_focused.steps[0].id == "step-1"
+        assert fixed_focused.steps[0].action_hint == "goto"
+        assert fixed_focused.steps[9].title == "Save New Customer"
+        assert fixed_focused.steps[9].confirmed is True
+        assert fixed_focused.steps[-1].id == "step-12"
+
+        # Even without step_id, returning a 1-step subset preserves all 12 steps
+        fixed_global = await planner.resolve_plan_issues(
+            plan=full_plan,
+            test_environment=True,
+        )
+        assert len(fixed_global.steps) == 12
+        assert fixed_global.steps[0].id == "step-1"
+        assert fixed_global.steps[9].title == "Save New Customer"
+    finally:
+        await resp_client.aclose()
+

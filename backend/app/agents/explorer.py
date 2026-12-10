@@ -36,7 +36,9 @@ from app.services.browser import (
     compact_aria_snapshot,
     extract_visible_page_alerts,
     find_playwright_locator,
+    infer_input_value_from_dom,
     is_editable_locator,
+    is_locator_outside_open_modal,
     normalize_ref_to_locator,
     read_control_value,
     resolve_locator,
@@ -98,6 +100,16 @@ def _is_close_picker_step(step: PlanStep) -> bool:
     has_close = any(k in text for k in ("close", "dismiss", "collapse", "hide"))
     has_picker = any(k in text for k in ("dropdown", "picker", "popover", "selector", "menu", "listbox"))
     return has_close and has_picker
+
+
+def _is_open_picker_step(step: PlanStep) -> bool:
+    """Return True when step intends to open or focus a dropdown/picker/combobox."""
+    if _is_close_picker_step(step):
+        return False
+    text = f"{step.title} {step.intent} {step.target_description} {step.expected_outcome}".lower()
+    has_open = any(k in text for k in ("open", "expand", "show", "trigger", "focus", "search"))
+    has_picker = any(k in text for k in ("dropdown", "picker", "popover", "combobox", "suggestions", "listbox"))
+    return has_open and has_picker
 
 
 class ReplanRequiredError(RuntimeError):
@@ -662,7 +674,14 @@ class ExplorerAgent:
             if chosen_locator is not None and confidence >= self._thresholds.act and target_is_present:
                 try:
                     structured_locator = chosen_locator
-                    if decided_action == "fill" and not await is_editable_locator(
+                    step_ctx_guard = f"{active_step.title} {active_step.target_description} {active_step.intent}"
+                    if await is_locator_outside_open_modal(page, structured_locator, step_ctx_guard):
+                        pw_modal = await self._try_playwright_rescue(
+                            page, active_step, decided_action=decided_action, nodes=nodes
+                        )
+                        if pw_modal is not None:
+                            structured_locator = pw_modal
+                    elif decided_action == "fill" and not await is_editable_locator(
                         resolve_locator(page, structured_locator)
                     ):
                         pw_swap = await self._try_playwright_rescue(
@@ -1021,7 +1040,11 @@ class ExplorerAgent:
         action = step.action_hint if step.action_hint in {"fill", "click", "select"} else decided_action
         if action == "press":
             hint_txt = f"{step.title} {step.target_description}".lower()
-            if any(k in hint_txt for k in ("search", "input", "field", "box", "filter", "textbox")):
+            non_editable = any(
+                phrase in hint_txt
+                for phrase in ("not an editable", "not editable", "scroll container", "scrollable", "sidebar", "nav")
+            )
+            if not non_editable and any(k in hint_txt for k in ("search", "input", "field", "box", "filter", "textbox")):
                 action = "fill"
         return await find_playwright_locator(
             page,
@@ -1073,12 +1096,20 @@ class ExplorerAgent:
         await wait_for_ui_ready(page, max_wait_ms=2_500)
 
         if action == "click":
-            with contextlib.suppress(Exception):
-                await loc.scroll_into_view_if_needed(timeout=1_500)
-            await loc.click(timeout=8_000)
-            if _is_close_picker_step(step) and await _has_open_dropdown_popup(page):
+            already_open_picker = False
+            if _is_open_picker_step(step):
                 with contextlib.suppress(Exception):
-                    await page.keyboard.press("Escape")
+                    expanded = await loc.first.evaluate(
+                        """el => el ? (el.getAttribute('aria-expanded') === 'true' || el.getAttribute('data-state') === 'open') : false"""
+                    )
+                    already_open_picker = bool(expanded) or await _has_open_dropdown_popup(page)
+            if not already_open_picker:
+                with contextlib.suppress(Exception):
+                    await loc.scroll_into_view_if_needed(timeout=1_500)
+                await loc.click(timeout=8_000)
+                if _is_close_picker_step(step) and await _has_open_dropdown_popup(page):
+                    with contextlib.suppress(Exception):
+                        await page.keyboard.press("Escape")
         elif action == "fill":
             cur_val, is_disabled = await read_control_value(loc)
             raw_clean = (raw_input or "").strip()
@@ -1093,7 +1124,13 @@ class ExplorerAgent:
             elif not raw_clean or raw_clean.lower() in _EMPTY_INPUT_VALUES or raw_clean.lower() == "preloaded":
                 if cur_val:
                     return cur_val
-                resolved = _generate_test_value_for_step(step, page.url)
+                dom_inferred = await infer_input_value_from_dom(
+                    loc,
+                    step_title=step.title,
+                    target_description=step.target_description,
+                    target_url=page.url,
+                )
+                resolved = dom_inferred or _generate_test_value_for_step(step, page.url)
                 selected_value = resolved
             else:
                 resolved = raw_input or ""
@@ -1153,9 +1190,48 @@ class ExplorerAgent:
         elif action == "select":
             selected_value = await select_dropdown_option(loc, raw_input or "", timeout_ms=8_000)
         elif action == "press":
-            with contextlib.suppress(Exception):
-                await loc.scroll_into_view_if_needed(timeout=1_500)
-            await loc.press(raw_input or "Enter", timeout=5_000)
+            key_to_press = raw_input or "Enter"
+            if _is_close_picker_step(step) and key_to_press.lower() in {"escape", "esc"}:
+                if await _has_open_dropdown_popup(page):
+                    await page.keyboard.press("Escape")
+            else:
+                with contextlib.suppress(Exception):
+                    await loc.scroll_into_view_if_needed(timeout=1_500)
+                await loc.press(key_to_press, timeout=5_000)
+                scroll_key = key_to_press.lower()
+                if scroll_key in {"end", "home", "pagedown", "pageup", "arrowdown", "arrowup"}:
+                    with contextlib.suppress(Exception):
+                        await loc.first.evaluate(
+                            """(el, key) => {
+                                const findScrollable = (start) => {
+                                    let cur = start;
+                                    while (cur && cur !== document.body) {
+                                        const st = window.getComputedStyle(cur);
+                                        const oy = st.overflowY || '';
+                                        if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && cur.scrollHeight > cur.clientHeight + 4) {
+                                            return cur;
+                                        }
+                                        cur = cur.parentElement;
+                                    }
+                                    const scope = start.closest('[role="dialog"], [role="alertdialog"], aside, nav, [data-sidebar="content"]') || document;
+                                    const cands = [...scope.querySelectorAll('*')].filter(n => {
+                                        const st = window.getComputedStyle(n);
+                                        const oy = st.overflowY || '';
+                                        return (oy === 'auto' || oy === 'scroll' || oy === 'overlay') && n.scrollHeight > n.clientHeight + 4;
+                                    });
+                                    return cands[0] || document.scrollingElement || document.documentElement;
+                                };
+                                const sc = findScrollable(el);
+                                if (!sc) return;
+                                if (key === 'end') sc.scrollTop = sc.scrollHeight;
+                                else if (key === 'home') sc.scrollTop = 0;
+                                else if (key === 'pagedown') sc.scrollTop += Math.max(240, Math.round(sc.clientHeight * 0.8));
+                                else if (key === 'pageup') sc.scrollTop -= Math.max(240, Math.round(sc.clientHeight * 0.8));
+                                else if (key === 'arrowdown') sc.scrollTop += 80;
+                                else if (key === 'arrowup') sc.scrollTop -= 80;
+                            }""",
+                            scroll_key,
+                        )
         elif action == "scroll":
             await loc.scroll_into_view_if_needed(timeout=5_000)
         elif action in {"wait_for", "assert"}:
@@ -1180,7 +1256,14 @@ class ExplorerAgent:
 
         dialog_expected_closed = any(
             k in f"{step.target_description} {step.expected_outcome}".lower()
-            for k in ("dialog closes", "dialog is closed", "form closes", "modal closes")
+            for k in (
+                "dialog closes",
+                "dialog is closed",
+                "form closes",
+                "modal closes",
+                "dialog disappears",
+                "modal disappears",
+            )
         )
         if dialog_expected_closed:
             has_open_modal = await page.evaluate(
@@ -1192,6 +1275,16 @@ class ExplorerAgent:
             )
             if has_open_modal:
                 return False, 0.08
+            alert_after_close = await extract_visible_page_alerts(page)
+            has_err_alert = bool(
+                alert_after_close
+                and any(
+                    e in alert_after_close.lower()
+                    for e in ("invalid", "incorrect", "failed", "required", "error", "unauthorized")
+                )
+            )
+            if not has_err_alert:
+                return True, 0.96
 
         if action == "fill" and structured is not None:
             try:
@@ -1209,6 +1302,58 @@ class ExplorerAgent:
             except Exception:
                 pass
 
+        if action == "click" and structured is not None:
+            try:
+                checked_selected = await resolve_locator(page, structured).first.evaluate(
+                    """el => {
+                        if (!el) return false;
+                        const role = (el.getAttribute('role') || '').toLowerCase();
+                        const chk = el.type === 'checkbox' ? Boolean(el.checked) : false;
+                        const ariaChk = el.getAttribute('aria-checked') === 'true' || el.getAttribute('data-state') === 'checked';
+                        const ariaSel = el.getAttribute('aria-selected') === 'true';
+                        if (chk || ariaChk || ariaSel) return true;
+                        const innerInp = el.querySelector && el.querySelector('input[type="checkbox"]:checked, [aria-checked="true"], [data-state="checked"]');
+                        return Boolean(innerInp) || (['option', 'menuitemcheckbox', 'checkbox'].includes(role) && Boolean(el.getAttribute('data-selected') === 'true'));
+                    }"""
+                )
+                if checked_selected:
+                    return True, 0.96
+            except Exception:
+                pass
+
+        if _is_open_picker_step(step):
+            has_popup = await _has_open_dropdown_popup(page)
+            has_expanded = False
+            if structured is not None:
+                with contextlib.suppress(Exception):
+                    has_expanded = bool(
+                        await resolve_locator(page, structured).first.evaluate(
+                            "el => el ? (el.getAttribute('aria-expanded') === 'true' || el.getAttribute('data-state') === 'open') : false"
+                        )
+                    )
+            if has_popup or has_expanded:
+                return True, 0.96
+
+        if action in {"press", "scroll"}:
+            vis_match = re.search(
+                r"^\s*([A-Z][A-Za-z0-9 _/-]{1,32}?)(?:\s+under\s+[A-Z][A-Za-z0-9 _/-]+)?\s+is\s+(?:visible|shown|in view|displayed)",
+                step.expected_outcome.strip(),
+            )
+            if vis_match:
+                target_lbl = vis_match.group(1).strip()
+                with contextlib.suppress(Exception):
+                    scope = page.locator("[role='dialog'], [role='alertdialog']").last
+                    if await scope.count() == 0:
+                        scope = page.locator("body")
+                    cand = scope.get_by_role("button", name=target_lbl).or_(
+                        scope.get_by_role("link", name=target_lbl)
+                    ).or_(scope.get_by_text(target_lbl, exact=False)).first
+                    if await cand.count() > 0:
+                        with contextlib.suppress(Exception):
+                            await cand.scroll_into_view_if_needed(timeout=1_200)
+                        if await cand.is_visible():
+                            return True, 0.94
+
         quoted = _QUOTED_STR_RE.findall(step.expected_outcome)
         for q_text in quoted:
             try:
@@ -1216,6 +1361,29 @@ class ExplorerAgent:
                 return True, 0.99
             except Exception:
                 pass
+
+        if step.action_hint in {"wait_for", "assert"} and any(
+            k in f"{step.title} {step.target_description} {step.expected_outcome}".lower()
+            for k in ("row", "table", "record", "result", "list")
+        ):
+            row_search_text = f"{step.title} {step.target_description} {step.expected_outcome}"
+            code_tokens = re.findall(
+                r"\b[A-Za-z]+[-_]?\d+[A-Za-z0-9-]*\b",
+                row_search_text,
+            )
+            proper_phrases = re.findall(
+                r"\b[A-Z][a-zA-Z0-9]{2,}(?:\s+[A-Z][a-zA-Z0-9]{2,}){1,3}\b",
+                row_search_text,
+            )
+            skip_phrases = {"Customer Name", "Customer Code", "Customers List", "Saved Customer", "Show Saved"}
+            entity_candidates = [*code_tokens[:2], *[p for p in proper_phrases if p not in skip_phrases][:2]]
+            for tok in entity_candidates:
+                try:
+                    row_loc = page.locator("tr, [role='row']").filter(has_text=tok).first
+                    if await row_loc.is_visible():
+                        return True, 0.96
+                except Exception:
+                    continue
 
         # Wait briefly for slow UI updates or SPA redirects before Noul verification
         if step.action_hint in {"wait_for", "assert", "click", "press"} or action in {"wait_for", "assert", "click", "press"}:

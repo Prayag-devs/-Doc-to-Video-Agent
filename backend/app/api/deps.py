@@ -7,12 +7,19 @@ from fastapi import Request
 from app.core.config import Settings, get_settings
 from app.services.runner import RunExecutor
 from app.services.storage import ArtifactStorage
+from app.services.video_editor import VideoEditExecutor
 
 
 def get_executor(request: Request) -> RunExecutor:
     """Resolve RunExecutor from FastAPI app.state."""
     executor: RunExecutor = request.app.state.executor
     return executor
+
+
+def get_video_editor(request: Request) -> VideoEditExecutor:
+    """Resolve VideoEditExecutor from FastAPI app.state."""
+    video_editor: VideoEditExecutor = request.app.state.video_editor
+    return video_editor
 
 
 def get_storage(request: Request) -> ArtifactStorage:

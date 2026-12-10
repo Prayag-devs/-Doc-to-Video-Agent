@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { createRun, DEFAULT_TTS_VOICES, listTtsVoices, playVoicePreview } from "../api/client";
-import type { InputMode, RunDetail, RunOptions, TtsVoiceInfo } from "../types";
+import { useState, type FormEvent } from "react";
+import { createRun } from "../api/client";
+import { useTtsVoiceDefaults } from "../hooks/useTtsVoiceDefaults";
+import type { InputMode, RunDetail, RunOptions } from "../types";
+import { AudioVoiceControls } from "./AudioVoiceControls";
 
 interface NewRunFormProps {
   onCreated: (run: RunDetail) => void;
@@ -29,9 +31,17 @@ export function NewRunForm({ onCreated }: NewRunFormProps) {
   const [useStub, setUseStub] = useState(false);
   const [provider, setProvider] = useState<"jev" | "openai" | "stub">("jev");
   const [narrate, setNarrate] = useState(true);
-  const [ttsModel, setTtsModel] = useState("gemini-3.8-flash-tts");
-  const [ttsVoice, setTtsVoice] = useState("Kore");
-  const [ttsStyle, setTtsStyle] = useState("clear, calm, professional software walkthrough");
+  const {
+    ttsModel,
+    ttsVoice,
+    ttsStyle,
+    voices,
+    previewError,
+    setTtsModel,
+    setTtsVoice,
+    setTtsStyle,
+    setPreviewError,
+  } = useTtsVoiceDefaults();
   const [recordWholeApp, setRecordWholeApp] = useState(false);
   const [defaultInputMode, setDefaultInputMode] = useState<InputMode>("human_type");
   const [adaptiveReplan, setAdaptiveReplan] = useState(true);
@@ -39,35 +49,13 @@ export function NewRunForm({ onCreated }: NewRunFormProps) {
   const [testEnvironment, setTestEnvironment] = useState(true);
   const [maxStepsOverride, setMaxStepsOverride] = useState<string>("");
   const [maxSecondsOverride, setMaxSecondsOverride] = useState<string>("");
-  const [voices, setVoices] = useState<TtsVoiceInfo[]>(DEFAULT_TTS_VOICES);
-  const [previewError, setPreviewError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const voiceConfigTouched = useRef(false);
 
-  useEffect(() => {
-    let cancelled = false;
-    void listTtsVoices()
-      .then((res) => {
-        if (cancelled) return;
-        if (res.voices?.length) setVoices(res.voices);
-        if (!voiceConfigTouched.current) {
-          if (res.default_model) setTtsModel(res.default_model);
-          if (res.default_voice) setTtsVoice(res.default_voice);
-          if (res.default_style) setTtsStyle(res.default_style);
-        }
-      })
-      .catch(() => {
-        // Keep built-in fallback list when backend is offline or stubbed
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const modelChoices = Array.from(
-    new Set(["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", ...(ttsModel ? [ttsModel] : [])])
-  );
+  const likelyNeedsLoginCreds =
+    (/login|signin|auth/i.test(targetUrl) ||
+      /login|sign in|password|{{secret:/i.test(`${docText} ${agentPrompt}`)) &&
+    !creds.some((row) => row.key.trim().length > 0 && row.value.trim().length > 0);
 
   const handleAddCred = () => {
     setCreds((prev) => [...prev, { key: "", value: "" }]);
@@ -305,6 +293,14 @@ export function NewRunForm({ onCreated }: NewRunFormProps) {
           </div>
 
           <div className="space-y-2">
+            {likelyNeedsLoginCreds && (
+              <p
+                role="note"
+                className="border border-amber-300/80 bg-amber-50/70 px-3 py-1.5 font-mono text-[11px] text-amber-900 dark:border-[#9e7738]/60 dark:bg-[#111c2a] dark:text-[#f5d08a]"
+              >
+                Login flow detected with empty credentials &mdash; add your username &amp; password above so execution runs unattended from step 1.
+              </p>
+            )}
             {creds.map((row, idx) => (
               <div key={idx} className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1fr_92px]">
                 <input
@@ -481,100 +477,25 @@ export function NewRunForm({ onCreated }: NewRunFormProps) {
             </div>
           </div>
 
-          <div className="grid gap-4 md:grid-cols-3">
-            <div className="space-y-1.5">
-              <label htmlFor="opt-tts-model" className="block font-serif text-xs font-medium text-slate-700 dark:text-slate-300">
-                TTS Model
-              </label>
-              <select
-                id="opt-tts-model"
-                value={ttsModel}
-                onChange={(e) => {
-                  voiceConfigTouched.current = true;
-                  setTtsModel(e.target.value);
-                }}
-                className={INPUT_CLASS}
-              >
-                {modelChoices.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="space-y-1.5">
-              <label htmlFor="opt-tts-voice" className="block font-serif text-xs font-medium text-slate-700 dark:text-slate-300">
-                Audio Voice
-              </label>
-              <div className="flex items-stretch gap-1.5">
-                <select
-                  id="opt-tts-voice"
-                  value={ttsVoice}
-                  onChange={(e) => {
-                    const nextVoice = e.target.value;
-                    voiceConfigTouched.current = true;
-                    setPreviewError(null);
-                    setTtsVoice(nextVoice);
-                    if (!narrate) {
-                      setNarrate(true);
-                      setConvertMp4(true);
-                    }
-                    void playVoicePreview(nextVoice, ttsModel, ttsStyle, setPreviewError);
-                  }}
-                  className={`${INPUT_CLASS} flex-1`}
-                >
-                  {voices.map((v) => (
-                    <option key={v.name} value={v.name}>
-                      {v.name}
-                      {v.gender ? ` (${v.gender})` : ""}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPreviewError(null);
-                    void playVoicePreview(ttsVoice, ttsModel, ttsStyle, setPreviewError);
-                  }}
-                  aria-label="Preview selected voice"
-                  title="Play voice preview"
-                  className="inline-flex h-10 w-10 shrink-0 items-center justify-center border border-slate-300 bg-white text-slate-700 transition hover:border-amber-600 hover:text-amber-700 dark:border-[#18293b] dark:bg-[#050b12] dark:text-slate-200 dark:hover:border-[#eab354] dark:hover:text-[#eab354]"
-                >
-                  <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-                    <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-                    <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
-                  </svg>
-                </button>
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <label htmlFor="opt-tts-style" className="block font-serif text-xs font-medium text-slate-700 dark:text-slate-300">
-                Delivery Style
-              </label>
-              <input
-                id="opt-tts-style"
-                type="text"
-                value={ttsStyle}
-                onChange={(e) => {
-                  voiceConfigTouched.current = true;
-                  setTtsStyle(e.target.value);
-                }}
-                className={INPUT_CLASS}
-              />
-            </div>
-          </div>
-
-          {previewError && (
-            <div
-              role="alert"
-              className="border border-rose-300 bg-rose-50 px-3 py-2 font-mono text-xs text-rose-700 dark:border-rose-500/40 dark:bg-rose-950/50 dark:text-rose-200"
-            >
-              {previewError}
-            </div>
-          )}
+          <AudioVoiceControls
+            idPrefix="opt-tts"
+            ttsModel={ttsModel}
+            ttsVoice={ttsVoice}
+            ttsStyle={ttsStyle}
+            voices={voices}
+            previewError={previewError}
+            inputClass={INPUT_CLASS}
+            onModelChange={setTtsModel}
+            onVoiceChange={(nextVoice) => {
+              setTtsVoice(nextVoice);
+              if (!narrate) {
+                setNarrate(true);
+                setConvertMp4(true);
+              }
+            }}
+            onStyleChange={setTtsStyle}
+            onPreviewError={setPreviewError}
+          />
         </div>
       </div>
     </form>

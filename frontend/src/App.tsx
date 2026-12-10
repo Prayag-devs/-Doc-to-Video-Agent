@@ -5,9 +5,11 @@ import { LiveRunView } from "./components/LiveRunView";
 import { NewRunForm } from "./components/NewRunForm";
 import { PlanEditor } from "./components/PlanEditor";
 import { ResultView } from "./components/ResultView";
+import { EditVideoView } from "./components/EditVideoView";
+import { CreateAudioView } from "./components/CreateAudioView";
 import type { Plan, RunDetail, RunOptions } from "./types";
 
-type TabMode = "new" | "plan" | "live" | "result";
+type TabMode = "new" | "plan" | "live" | "result" | "edit" | "audio";
 type ThemeMode = "light" | "dark";
 
 const THEME_STORAGE_KEY = "doc2video-theme";
@@ -153,6 +155,12 @@ export function App() {
               <button type="button" onClick={() => setTab("new")} className={navLinkClass(tab === "new")}>
                 New Run
               </button>
+              <button type="button" onClick={() => setTab("edit")} className={navLinkClass(tab === "edit")}>
+                Edit Video
+              </button>
+              <button type="button" onClick={() => setTab("audio")} className={navLinkClass(tab === "audio")}>
+                Create Audio
+              </button>
               {activeRun?.plan && (
                 <button type="button" onClick={() => setTab("plan")} className={navLinkClass(tab === "plan")}>
                   Plan Review
@@ -252,6 +260,8 @@ export function App() {
 
           <main className="min-w-0">
             {tab === "new" && <NewRunForm onCreated={handleCreated} />}
+            {tab === "edit" && <EditVideoView />}
+            {tab === "audio" && <CreateAudioView />}
             {tab === "plan" && activeRun?.plan && (
               <PlanEditor
                 runId={activeRun.id}

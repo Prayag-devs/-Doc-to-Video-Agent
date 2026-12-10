@@ -85,3 +85,30 @@ class ArtifactRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     run: Mapped[RunRecord] = relationship(back_populates="artifacts")
+
+
+class VideoEditRecord(Base):
+    """Persisted job state, probed media info, transcript segments, and outputs for Edit Video Mode."""
+
+    __tablename__ = "video_edits"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    status: Mapped[str] = mapped_column(String(32), index=True, default="uploaded")
+    source_filename: Mapped[str] = mapped_column(String(255))
+    media_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    options_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    original_segments_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    segments_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    timeline_issues_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    activity_log_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    proposals_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    ai_audio_selection_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    comparison_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    progress_pct: Mapped[int] = mapped_column(Integer, default=0)
+    current_operation: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    polish_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )

@@ -398,3 +398,42 @@ async def test_explorer_handles_preloaded_fields_date_variants_and_loading_spinn
             await context.close()
 
 
+@pytest.mark.asyncio
+async def test_dom_input_inference_respects_html_constraints_and_datalist() -> None:
+    from datetime import UTC, datetime
+
+    from app.services.browser import infer_input_value_from_dom
+
+    async with BrowserService(headless=True) as browser_svc:
+        ctx = await browser_svc.new_context()
+        try:
+            page = await ctx.new_page()
+            await page.set_content(
+                """
+                <form>
+                    <input id="dt" type="date" aria-label="Joining Date" />
+                    <input id="qty" type="number" min="20" max="30" step="5" aria-label="Qty" />
+                    <input id="dl-input" type="text" list="brands" aria-label="Brand" />
+                    <datalist id="brands">
+                        <option value="Select brand"></option>
+                        <option value="HydraForge"></option>
+                    </datalist>
+                </form>
+                """
+            )
+            dt_val = await infer_input_value_from_dom(
+                page.locator("#dt"), step_title="Joining Date", target_url="https://app.optimo-qa.org"
+            )
+            qty_val = await infer_input_value_from_dom(
+                page.locator("#qty"), step_title="Qty", target_url="https://app.optimo-qa.org"
+            )
+            dl_val = await infer_input_value_from_dom(
+                page.locator("#dl-input"), step_title="Brand", target_url="https://app.optimo-qa.org"
+            )
+            assert dt_val == datetime.now(UTC).date().isoformat()
+            assert qty_val == "25"
+            assert dl_val == "HydraForge"
+        finally:
+            await ctx.close()
+
+

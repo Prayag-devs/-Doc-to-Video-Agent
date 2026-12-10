@@ -253,4 +253,139 @@ describe("PlanEditor", () => {
     await waitFor(() => expect(screen.getByLabelText("Step 2 input")).toHaveValue("Priya Test"));
     expect(onPlanSaved).toHaveBeenCalledTimes(2);
   });
+
+  it("resolves blocking issues with AI, scans again, and reports clean or remaining warnings", async () => {
+    const user = userEvent.setup();
+    const blockingPlan: Plan = {
+      id: "plan-block",
+      target_url: "http://127.0.0.1:8000/customers",
+      doc_title: "Customer Onboarding",
+      requires_auth: false,
+      model_used: "gpt-6.2-sol",
+      notes: "Draft with blocker",
+      ambiguities: [
+        {
+          step_id: "step-1",
+          severity: "blocking",
+          kind: "missing_data",
+          message: "Step 1 target description 'button' is ambiguous.",
+          suggestion: "Clarify or click Resolve with AI.",
+        },
+      ],
+      steps: [
+        {
+          id: "step-1",
+          order: 1,
+          title: "Open Add Customer",
+          intent: "Open form",
+          target_description: "button",
+          action_hint: "click",
+          input_value: null,
+          expected_outcome: "Form visible",
+          critical: true,
+          confirmed: false,
+          chapter_title: "Open Add Customer",
+        },
+      ],
+    };
+
+    const resolvedCleanPlan: Plan = {
+      ...blockingPlan,
+      ambiguities: [],
+      missing_data_step_ids: [],
+      steps: [
+        {
+          ...blockingPlan.steps[0]!,
+          target_description: "Add Customer",
+          confirmed: true,
+        },
+      ],
+    };
+
+    const remainingWarningPlan: Plan = {
+      ...blockingPlan,
+      ambiguities: [
+        {
+          step_id: "step-1",
+          severity: "warning",
+          kind: "ambiguous_target",
+          message: "Confirm exact button label before recording.",
+          suggestion: "Check label",
+        },
+      ],
+    };
+
+    let scanAttempt = 0;
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.endsWith("/resolve")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(resolvedCleanPlan), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
+      if (url.endsWith("/scan")) {
+        scanAttempt += 1;
+        if (scanAttempt === 1) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                plan: remainingWarningPlan,
+                blocking_count: 0,
+                warning_count: 1,
+                missing_data_count: 0,
+                has_issues: true,
+                message: "Scan found 1 warning(s).",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            )
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              plan: resolvedCleanPlan,
+              blocking_count: 0,
+              warning_count: 0,
+              missing_data_count: 0,
+              has_issues: false,
+              message: "There are no warnings — plan scan passed cleanly.",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify(blockingPlan), { status: 200 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const onPlanSaved = vi.fn();
+    render(
+      <PlanEditor
+        runId="run-block"
+        plan={blockingPlan}
+        onPlanSaved={onPlanSaved}
+        onStarted={vi.fn()}
+      />
+    );
+
+    // Clicking Resolve with AI inside the blocking section resolves then rescans
+    await user.click(screen.getByRole("button", { name: /Resolve blocking issue with AI/i }));
+    await waitFor(() =>
+      expect(screen.getByRole("status", { name: "Plan scan result" })).toHaveTextContent(
+        /Scan found 1 warning\(s\)/i
+      )
+    );
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).endsWith("/resolve"))).toBe(true);
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).endsWith("/scan"))).toBe(true);
+
+    // Second Resolve with AI passes rescan cleanly with no warnings message
+    await user.click(screen.getByRole("button", { name: /^Resolve with AI$/i }));
+    await waitFor(() =>
+      expect(screen.getByRole("status", { name: "Plan scan result" })).toHaveTextContent(
+        /There are no warnings/i
+      )
+    );
+  });
 });

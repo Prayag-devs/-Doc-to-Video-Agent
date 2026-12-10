@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from app.db.models import Base
@@ -34,7 +35,25 @@ def make_engine_and_sessionmaker(
     return engine, session_factory
 
 
+_VIDEO_EDIT_COMPAT_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("original_segments_json", "JSON NOT NULL DEFAULT '[]'"),
+    ("timeline_issues_json", "JSON NOT NULL DEFAULT '[]'"),
+    ("activity_log_json", "JSON NOT NULL DEFAULT '[]'"),
+    ("proposals_json", "JSON NOT NULL DEFAULT '[]'"),
+    ("ai_audio_selection_json", "JSON"),
+    ("comparison_json", "JSON"),
+    ("progress_pct", "INTEGER NOT NULL DEFAULT 0"),
+    ("current_operation", "VARCHAR(255)"),
+)
+
+
 async def init_db(engine: AsyncEngine) -> None:
-    """Create schema tables if not yet present (dev convenience; prod uses Alembic)."""
+    """Create schema tables and backfill additive columns on existing SQLite dev DBs."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if engine.dialect.name == "sqlite":
+            rows = (await conn.execute(text("PRAGMA table_info(video_edits)"))).fetchall()
+            existing = {str(r[1]) for r in rows}
+            for col_name, col_ddl in _VIDEO_EDIT_COMPAT_COLUMNS:
+                if col_name not in existing:
+                    await conn.execute(text(f"ALTER TABLE video_edits ADD COLUMN {col_name} {col_ddl}"))

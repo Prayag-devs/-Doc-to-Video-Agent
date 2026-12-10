@@ -28,7 +28,11 @@ from app.core.thresholds import Thresholds
 from app.models.plan import Plan, PlanStep
 from app.models.run import HandoffInfo, HandoffResumeRequest, RunStatus, SSEEventMessage
 from app.models.storyboard import ExplorationTrace, Storyboard
-from app.services.browser import BrowserService, extract_visible_page_alerts
+from app.services.browser import (
+    BrowserService,
+    extract_empty_required_modal_fields,
+    extract_visible_page_alerts,
+)
 from app.services.compiler import StoryboardCompiler
 from app.services.decision_client import DecisionClient
 from app.services.recorder import ReplayRecorder, ReplayResult
@@ -475,16 +479,124 @@ class Supervisor:
                     if self._planner is not None:
                         try:
                             tracker.record_replan()
+                            page_alert = await extract_visible_page_alerts(session_page) or ""
+                            combined_err = f"{exc.reason} {page_alert}".strip()
+                            empty_req_fields = await extract_empty_required_modal_fields(
+                                session_page, alert_text=combined_err
+                            )
+                            replan_reason = combined_err
+                            if empty_req_fields:
+                                replan_reason = (
+                                    f"{combined_err} | EMPTY OR INVALID REQUIRED FIELDS IN MODAL "
+                                    f"(MUST FIX ALL OF THESE BEFORE SAVE): {', '.join(empty_req_fields)}"
+                                )
                             replacement_steps = await self._planner.replan_from_state(
                                 plan=active_plan,
                                 failed_step=exc.failed_step,
                                 current_url=exc.current_url or active_plan.target_url,
                                 aria_snapshot=exc.aria_snapshot,
                                 condition_summary=exc.condition_summary,
-                                error_reason=exc.reason,
+                                error_reason=replan_reason,
                                 remaining_steps=active_plan.steps[failed_idx + 1 :],
                                 secret_keys=self._vault.keys(),
                             )
+                            # Guard against infinite identical Save-click or invalid-format loops inside modals
+                            rem_ids = {s.id for s in active_plan.steps[failed_idx + 1 :]}
+                            added_head = [
+                                s for s in replacement_steps if s.id not in rem_ids or s.id == exc.step_id
+                            ]
+                            digits_req = re.search(r"(\d+)\s*digits?", combined_err.lower())
+                            if digits_req:
+                                normalized_head: list[PlanStep] = []
+                                need_len = int(digits_req.group(1))
+                                err_low = combined_err.lower()
+                                req_lows = [f.lower() for f in empty_req_fields]
+                                for s in added_head:
+                                    if s.action_hint == "fill":
+                                        s_lbl = f"{s.title} {s.target_description}".lower()
+                                        targets_err_field = (
+                                            any(r in s_lbl or s_lbl in r for r in req_lows)
+                                            or any(k in s_lbl for k in ("phone", "mobile", "tel", "contact number", "digit"))
+                                            or ("number" in s_lbl and "number" in err_low)
+                                        )
+                                        cand_val = (s.input_value or "").strip()
+                                        if targets_err_field and not (cand_val.isdigit() and len(cand_val) == need_len):
+                                            cand_val = _generate_test_value_for_step(
+                                                s,
+                                                str(session_page.url or active_plan.target_url),
+                                                constraint_hint=combined_err,
+                                            )
+                                            s = s.model_copy(update={"input_value": cand_val})
+                                    normalized_head.append(s)
+                                added_head = normalized_head
+                                replacement_steps = [
+                                    *added_head,
+                                    *[s for s in replacement_steps if s.id in rem_ids and s.id != exc.step_id],
+                                ]
+                            is_same_click_loop = (
+                                bool(empty_req_fields)
+                                and (
+                                    (
+                                        len(added_head) <= 1
+                                        and all(s.action_hint in {"click", "wait_for", "assert"} for s in added_head)
+                                    )
+                                    or (
+                                        any(k in combined_err.lower() for k in ("digits", "must be", "invalid", "format"))
+                                        and not any(s.action_hint == "fill" for s in added_head)
+                                    )
+                                )
+                            )
+                            is_save_submit = exc.failed_step.action_hint == "click" and any(
+                                k in f"{exc.failed_step.title} {exc.failed_step.intent} {exc.failed_step.target_description}".lower()
+                                for k in ("save", "submit", "create", "update", "confirm")
+                            )
+                            if is_same_click_loop:
+                                synth_fills: list[PlanStep] = []
+                                for fld_label in empty_req_fields:
+                                    cand_step = PlanStep(
+                                        id=f"fill-{fld_label[:12]}",
+                                        order=1,
+                                        title=f"Enter {fld_label}",
+                                        intent=f"Fill required {fld_label} inside modal",
+                                        target_description=fld_label,
+                                        action_hint="fill",
+                                        expected_outcome=f"{fld_label} populated",
+                                        critical=True,
+                                        confirmed=True,
+                                    )
+                                    val = _generate_test_value_for_step(
+                                        cand_step,
+                                        str(session_page.url or active_plan.target_url),
+                                        constraint_hint=combined_err,
+                                    )
+                                    synth_fills.append(cand_step.model_copy(update={"input_value": val}))
+                                save_retry = exc.failed_step.model_copy(
+                                    update={"confirmed": True, "critical": True}
+                                )
+                                replacement_steps = [
+                                    *synth_fills,
+                                    save_retry,
+                                    *active_plan.steps[failed_idx + 1 :],
+                                ]
+                            elif (
+                                is_save_submit
+                                and any(s.action_hint in {"fill", "select"} for s in added_head)
+                                and not any(
+                                    s.action_hint == "click"
+                                    and any(
+                                        k in f"{s.title} {s.intent} {s.target_description}".lower()
+                                        for k in ("save", "submit", "create", "update", "confirm")
+                                    )
+                                    for s in added_head
+                                )
+                            ):
+                                tail_steps = [s for s in replacement_steps if s in active_plan.steps[failed_idx + 1 :]]
+                                if not tail_steps and active_plan.steps[failed_idx + 1 :]:
+                                    tail_steps = list(active_plan.steps[failed_idx + 1 :])
+                                save_retry = exc.failed_step.model_copy(
+                                    update={"confirmed": True, "critical": True}
+                                )
+                                replacement_steps = [*added_head, save_retry, *tail_steps]
                             prefix_steps = list(active_plan.steps[:failed_idx])
                             remaining_orig = list(active_plan.steps[failed_idx + 1 :])
                             remaining_ids = {s.id for s in remaining_orig}
@@ -728,18 +840,27 @@ class Supervisor:
         note_txt = (resume_req.note or "").strip()
         if note_txt or resume_req.resolve_with_ai:
             page_alerts = await extract_visible_page_alerts(session_page)
+            combined_handoff_err = f"{exc_reason} {page_alerts or ''}".strip()
+            modal_fields = await extract_empty_required_modal_fields(
+                session_page, alert_text=combined_handoff_err
+            )
             if self._planner is not None:
                 try:
                     snap_text, _ = await self._browser.get_aria_snapshot(session_page)
                     reason_parts = [exc_reason]
                     if page_alerts:
                         reason_parts.append(f"VISIBLE PAGE ALERTS / MISSING FIELDS: {page_alerts}")
+                    if modal_fields:
+                        reason_parts.append(
+                            f"EMPTY OR INVALID MODAL FIELDS (FIX ALL BEFORE SAVE): {', '.join(modal_fields)}"
+                        )
                     if note_txt:
                         reason_parts.append(f"USER HANDOFF INPUT/INSTRUCTION: {note_txt}")
                     if resume_req.resolve_with_ai:
                         reason_parts.append(
                             "RESOLVE WITH AI: Inspect the live ARIA snapshot and visible validation errors, "
-                            "fix missing required fields using realistic test values or target the exact visible UI element."
+                            "fix missing or invalid required fields using valid constraint-matching test values "
+                            "or target the exact visible UI element."
                         )
                     replacement = await self._planner.replan_from_state(
                         plan=active_plan,

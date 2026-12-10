@@ -51,7 +51,7 @@ class Settings(BaseSettings):
     complex_line_threshold: int = Field(default=25, ge=1, validation_alias="COMPLEX_LINE_THRESHOLD")
     slow_network_ms_threshold: int = Field(default=1500, ge=100, validation_alias="SLOW_NETWORK_MS_THRESHOLD")
 
-    # Gemini TTS Narration
+    # Gemini TTS Narration & Video Audio Editing
     gemini_api_key: SecretStr | None = Field(default=None, validation_alias="GEMINI_API_KEY")
     gemini_tts_model: str = Field(default="gemini-3.8-flash-tts", validation_alias="GEMINI_TTS_MODEL")
     gemini_tts_voice: str = Field(default="Kore", validation_alias="GEMINI_TTS_VOICE")
@@ -62,6 +62,19 @@ class Settings(BaseSettings):
     gemini_tts_cache_dir: Path = Field(
         default=Path("./storage/tts_cache"),
         validation_alias="GEMINI_TTS_CACHE_DIR",
+    )
+    audio_transcribe_model: str = Field(
+        default="whisper-1",
+        validation_alias="AUDIO_TRANSCRIBE_MODEL",
+    )
+    audio_polish_model: str | None = Field(
+        default=None,
+        validation_alias="AUDIO_POLISH_MODEL",
+    )
+    max_video_upload_mb: int = Field(default=500, ge=1, le=2048, validation_alias="MAX_VIDEO_UPLOAD_MB")
+    local_music_dir: Path = Field(
+        default=Path(r"C:\Users\praya\Downloads\NCM"),
+        validation_alias="LOCAL_MUSIC_DIR",
     )
 
     # Storage & Database

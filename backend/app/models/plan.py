@@ -100,3 +100,30 @@ class PlanUpdateRequest(BaseModel):
     tts_model: str | None = None
     tts_voice: str | None = None
     tts_style: str | None = None
+
+
+class PlanResolveRequest(BaseModel):
+    """Payload to ask AI to resolve blocking errors or warnings in the current plan."""
+
+    step_id: str | None = None
+    issue_message: str | None = None
+    prompt: str = ""
+    include_warnings: bool = True
+
+
+class PlanScanRequest(BaseModel):
+    """Payload to scan the current (or edited) plan for errors and warnings."""
+
+    steps: list[PlanStep] | None = None
+    notes: str | None = None
+
+
+class PlanScanResponse(BaseModel):
+    """Result of scanning a plan for blocking errors, missing data, and warnings."""
+
+    plan: Plan
+    blocking_count: int = 0
+    warning_count: int = 0
+    missing_data_count: int = 0
+    has_issues: bool = False
+    message: str = ""

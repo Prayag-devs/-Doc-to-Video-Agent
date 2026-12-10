@@ -14,6 +14,7 @@ export default defineConfig(({ mode }) => {
       proxy: {
         "/runs": { target: apiTarget, changeOrigin: true },
         "/uploads": { target: apiTarget, changeOrigin: true },
+        "/video-edits": { target: apiTarget, changeOrigin: true },
         "/health": { target: apiTarget, changeOrigin: true },
       },
     },

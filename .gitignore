@@ -13,11 +13,19 @@ frontend/dist/
 
 # Runtime & secrets
 .env
-.env.local
+.env.*
+!.env.example
 data/
+storage/
 artifacts/
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.webm
 *.mp4
+*.mov
+*.mkv
+*.mp3
+*.wav
 calibration.json

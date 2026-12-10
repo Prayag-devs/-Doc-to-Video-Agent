@@ -1,5 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { DEFAULT_TTS_VOICES, listTtsVoices, playVoicePreview, promptPlan, startRun, updatePlan } from "../api/client";
+import {
+  DEFAULT_TTS_VOICES,
+  listTtsVoices,
+  playVoicePreview,
+  promptPlan,
+  resolvePlanWithAi,
+  scanPlan,
+  startRun,
+  updatePlan,
+} from "../api/client";
 import type {
   AmbiguityFlag,
   InputMode,
@@ -116,6 +125,11 @@ export function PlanEditor({
   const [narrationTouched, setNarrationTouched] = useState(false);
   const [agentPrompt, setAgentPrompt] = useState("");
   const [prompting, setPrompting] = useState(false);
+  const [resolvingPhase, setResolvingPhase] = useState<"idle" | "resolving" | "scanning">("idle");
+  const [scanResultNotice, setScanResultNotice] = useState<{
+    kind: "clean" | "issues";
+    message: string;
+  } | null>(null);
   const [highlightedStepId, setHighlightedStepId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -127,6 +141,11 @@ export function PlanEditor({
     setSteps(plan.steps);
     setNotes(plan.notes ?? "");
   }, [plan]);
+
+  useEffect(() => {
+    setScanResultNotice(null);
+    setResolvingPhase("idle");
+  }, [runId]);
 
   const goToStep = (stepId: string, focusField: boolean = false) => {
     setHighlightedStepId(stepId);
@@ -284,6 +303,67 @@ export function PlanEditor({
     }
   };
 
+  const applyScanOutcome = (scanRes: Awaited<ReturnType<typeof scanPlan>>) => {
+    setSteps(scanRes.plan.steps);
+    setNotes(scanRes.plan.notes ?? "");
+    onPlanSaved(scanRes.plan);
+    const remainingMissing = scanRes.plan.missing_data_step_ids?.length ?? scanRes.missing_data_count;
+    if (!scanRes.has_issues && scanRes.plan.ambiguities.length === 0 && remainingMissing === 0) {
+      setScanResultNotice({
+        kind: "clean",
+        message: scanRes.message || "There are no warnings — plan scan passed cleanly.",
+      });
+    } else {
+      setScanResultNotice({
+        kind: "issues",
+        message: scanRes.message || "Scan found remaining errors or warnings in the plan.",
+      });
+    }
+  };
+
+  const handleResolveAndScan = async (targetAmb?: AmbiguityFlag) => {
+    setError(null);
+    setSavedNotice(null);
+    setScanResultNotice(null);
+    setResolvingPhase("resolving");
+    try {
+      const resolved = await resolvePlanWithAi(runId, {
+        stepId: targetAmb?.step_id ?? null,
+        issueMessage: targetAmb?.message ?? null,
+      });
+      setSteps(resolved.steps);
+      setNotes(resolved.notes ?? "");
+      onPlanSaved(resolved);
+
+      setResolvingPhase("scanning");
+      const scanRes = await scanPlan(runId, resolved.steps, resolved.notes ?? null);
+      applyScanOutcome(scanRes);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to resolve and scan plan");
+    } finally {
+      setResolvingPhase("idle");
+    }
+  };
+
+  const handleScanOnly = async () => {
+    setError(null);
+    setSavedNotice(null);
+    setScanResultNotice(null);
+    setResolvingPhase("scanning");
+    try {
+      const scanRes = await scanPlan(runId, steps, notes);
+      applyScanOutcome(scanRes);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to scan plan");
+    } finally {
+      setResolvingPhase("idle");
+    }
+  };
+
+  const busyResolving = resolvingPhase !== "idle";
+  const blockingCount = plan.ambiguities.filter((a) => a.severity === "blocking").length;
+  const warningCount = plan.ambiguities.filter((a) => a.severity !== "blocking").length;
+
   const testEnvironment = options?.test_environment ?? true;
   const missingDataAmbiguities = plan.ambiguities.filter(isMissingDataAmbiguity);
   const localMissingSteps = steps.filter(isMissingInputStep);
@@ -338,7 +418,7 @@ export function PlanEditor({
           <button
             type="button"
             onClick={handleSave}
-            disabled={saving || starting}
+            disabled={saving || starting || busyResolving}
             className="inline-flex h-9 items-center border border-slate-300 bg-white px-4 font-mono text-[11px] font-medium uppercase tracking-wider text-slate-900 transition hover:border-amber-600 disabled:opacity-60 dark:border-[#1b2f44] dark:bg-[#050b12] dark:text-slate-100 dark:hover:border-[#eab354]"
           >
             {saving ? "Saving..." : "Save Plan"}
@@ -346,7 +426,7 @@ export function PlanEditor({
           <button
             type="button"
             onClick={handleStart}
-            disabled={saving || starting || steps.length === 0}
+            disabled={saving || starting || busyResolving || steps.length === 0}
             className="inline-flex h-9 items-center bg-[#eab354] px-4 font-mono text-[11px] font-bold uppercase tracking-wider text-[#081018] transition hover:bg-[#f2be66] disabled:opacity-60"
           >
             {starting ? "Starting..." : "Start Run"}
@@ -354,8 +434,78 @@ export function PlanEditor({
         </div>
       </div>
 
-      {plan.ambiguities.length > 0 && (
-        <div className="space-y-2" aria-label="Ambiguity warnings">
+      {(plan.ambiguities.length > 0 || busyResolving || scanResultNotice !== null) && (
+        <div
+          className={`space-y-2.5 border p-4 ${
+            blockingCount > 0
+              ? "border-rose-300/90 bg-rose-50/40 dark:border-rose-500/40 dark:bg-rose-950/20"
+              : plan.ambiguities.length > 0
+              ? "border-amber-300/90 bg-amber-50/40 dark:border-amber-500/40 dark:bg-amber-950/15"
+              : "border-emerald-300/90 bg-emerald-50/40 dark:border-emerald-500/40 dark:bg-emerald-950/20"
+          }`}
+          aria-label="Ambiguity warnings"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-serif text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {blockingCount > 0
+                  ? `Blocking Issues & Warnings (${blockingCount} blocking${warningCount > 0 ? ` · ${warningCount} warning${warningCount === 1 ? "" : "s"}` : ""})`
+                  : warningCount > 0
+                  ? `Plan Warnings (${warningCount} warning${warningCount === 1 ? "" : "s"})`
+                  : "Plan Scan"}
+              </h3>
+              <p className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                {busyResolving
+                  ? resolvingPhase === "resolving"
+                    ? "Step 1/2: Resolving plan errors with AI..."
+                    : "Step 2/2: Scanning updated plan for remaining errors or warnings..."
+                  : plan.ambiguities.length > 0
+                  ? "Resolve blocking errors/warnings with AI and automatically re-scan the plan."
+                  : "Re-scan anytime after editing steps."}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busyResolving || prompting || saving || starting}
+                onClick={() => void handleScanOnly()}
+                className="inline-flex h-8 items-center border border-slate-300 bg-white px-3 font-mono text-[11px] font-bold uppercase tracking-wider text-slate-800 transition hover:border-amber-600 disabled:opacity-60 dark:border-[#18293b] dark:bg-[#050b12] dark:text-slate-200 dark:hover:border-[#eab354]"
+              >
+                {resolvingPhase === "scanning" ? "Scanning..." : "Scan Plan"}
+              </button>
+              {plan.ambiguities.length > 0 && (
+                <button
+                  type="button"
+                  disabled={busyResolving || prompting || saving || starting}
+                  onClick={() => void handleResolveAndScan()}
+                  className="inline-flex h-8 items-center bg-[#eab354] px-3 font-mono text-[11px] font-bold uppercase tracking-wider text-[#081018] transition hover:bg-[#f2be66] disabled:opacity-60"
+                >
+                  {resolvingPhase === "resolving"
+                    ? "Resolving with AI..."
+                    : resolvingPhase === "scanning"
+                    ? "Scanning plan..."
+                    : "Resolve with AI"}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {scanResultNotice && (
+            <div
+              role="status"
+              aria-label="Plan scan result"
+              className={`border px-3.5 py-2.5 font-mono text-xs ${
+                scanResultNotice.kind === "clean"
+                  ? "border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-950/40 dark:text-emerald-200"
+                  : "border-rose-300 bg-rose-50 text-rose-800 dark:border-rose-500/40 dark:bg-rose-950/40 dark:text-rose-200"
+              }`}
+            >
+              {scanResultNotice.message}
+              {scanResultNotice.kind === "issues" &&
+                " Review the remaining items below, edit steps, or click Resolve with AI again."}
+            </div>
+          )}
+
           {plan.ambiguities.map((amb, idx) => {
             const matchedStep = resolveStepForAmbiguity(amb.step_id, steps);
             return (
@@ -376,20 +526,35 @@ export function PlanEditor({
                     {amb.step_id && <span className="font-mono text-xs opacity-80">[{amb.step_id}]</span>}
                     <span>{amb.message}</span>
                   </div>
-                  {matchedStep && (
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() =>
-                        goToStep(
-                          matchedStep.id,
-                          amb.kind === "missing_data" || amb.kind === "ambiguous_target"
-                        )
-                      }
-                      className="inline-flex h-7 shrink-0 items-center border border-current/35 bg-white/80 px-2.5 font-mono text-[10px] font-bold uppercase tracking-wider text-current transition hover:bg-white dark:bg-[#050b12]/80 dark:hover:bg-[#050b12]"
+                      disabled={busyResolving || prompting || saving || starting}
+                      onClick={() => void handleResolveAndScan(amb)}
+                      aria-label={`Resolve ${amb.severity} issue with AI`}
+                      className="inline-flex h-7 items-center bg-[#eab354] px-2.5 font-mono text-[10px] font-bold uppercase tracking-wider text-[#081018] transition hover:bg-[#f2be66] disabled:opacity-60"
                     >
-                      Go to Step #{matchedStep.order}
+                      {resolvingPhase === "resolving"
+                        ? "Resolving..."
+                        : resolvingPhase === "scanning"
+                        ? "Scanning..."
+                        : "Resolve with AI"}
                     </button>
-                  )}
+                    {matchedStep && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          goToStep(
+                            matchedStep.id,
+                            amb.kind === "missing_data" || amb.kind === "ambiguous_target"
+                          )
+                        }
+                        className="inline-flex h-7 items-center border border-current/35 bg-white/80 px-2.5 font-mono text-[10px] font-bold uppercase tracking-wider text-current transition hover:bg-white dark:bg-[#050b12]/80 dark:hover:bg-[#050b12]"
+                      >
+                        Go to Step #{matchedStep.order}
+                      </button>
+                    )}
+                  </div>
                 </div>
                 {amb.suggestion && <p className="mt-1 font-mono text-xs opacity-90">{amb.suggestion}</p>}
               </div>
@@ -424,7 +589,7 @@ export function PlanEditor({
             )}
             <button
               type="button"
-              disabled={prompting || saving || starting}
+              disabled={busyResolving || prompting || saving || starting}
               onClick={() => void handlePromptAction("", true)}
               className="inline-flex h-8 items-center bg-[#eab354] px-3 font-mono text-[11px] font-bold uppercase tracking-wider text-[#081018] transition hover:bg-[#f2be66] disabled:opacity-60"
             >
@@ -454,7 +619,7 @@ export function PlanEditor({
             value={agentPrompt}
             onChange={(e) => setAgentPrompt(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && agentPrompt.trim() && !prompting && !starting) {
+              if (e.key === "Enter" && agentPrompt.trim() && !busyResolving && !prompting && !starting) {
                 e.preventDefault();
                 void handlePromptAction(agentPrompt, false);
               }
@@ -464,7 +629,7 @@ export function PlanEditor({
           />
           <button
             type="button"
-            disabled={prompting || saving || starting || !agentPrompt.trim()}
+            disabled={busyResolving || prompting || saving || starting || !agentPrompt.trim()}
             onClick={() => void handlePromptAction(agentPrompt, false)}
             className="inline-flex h-9 shrink-0 items-center bg-[#eab354] px-4 font-mono text-[11px] font-bold uppercase tracking-wider text-[#081018] transition hover:bg-[#f2be66] disabled:opacity-60"
           >
